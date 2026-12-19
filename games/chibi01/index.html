@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>おしゃべりパレード</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden}
+body{font-family:"Hiragino Maru Gothic ProN","M PLUS Rounded 1c",sans-serif;background:linear-gradient(#8ed8ff 0%,#c8f2ff 45%,#a8e063 45.2%,#7ec850 100%);user-select:none;touch-action:manipulation}
+.cloud{position:absolute;font-size:64px;opacity:.9;animation:drift linear infinite}
+@keyframes drift{from{transform:translateX(-15vw)}to{transform:translateX(115vw)}}
+#princess{position:absolute;left:50%;top:6%;transform:translateX(-50%);text-align:center;z-index:5}
+#princess .face{font-size:110px;display:block;filter:drop-shadow(0 6px 8px rgba(0,0,0,.25));animation:bob 2.2s ease-in-out infinite}
+@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+#princess.talking .face{animation:talk .28s ease-in-out infinite}
+@keyframes talk{0%,100%{transform:scale(1)}50%{transform:scale(1.07) rotate(-2deg)}}
+#bubble{background:#fff;border-radius:22px;padding:10px 18px;font-size:21px;color:#444;min-height:34px;max-width:78vw;box-shadow:0 4px 12px rgba(0,0,0,.18);position:relative;margin-top:2px}
+#bubble:after{content:"";position:absolute;left:50%;top:-12px;transform:translateX(-50%);border:7px solid transparent;border-bottom-color:#fff}
+#field{position:absolute;left:0;right:0;top:34%;bottom:17%;display:grid;grid-template-columns:repeat(4,1fr);align-items:center;justify-items:center;padding:0 3vw}
+.item{font-size:76px;cursor:pointer;filter:drop-shadow(0 5px 6px rgba(0,0,0,.25));animation:idle 3s ease-in-out infinite;transition:transform .15s}
+.item:active{transform:scale(1.25)}
+@keyframes idle{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-7px) rotate(2deg)}}
+.item.jump{animation:jump .55s ease}
+@keyframes jump{0%{transform:translateY(0) scale(1)}35%{transform:translateY(-46px) scale(1.2) rotate(-8deg)}70%{transform:translateY(0) scale(1.05)}100%{transform:translateY(0)}}
+#parade{position:absolute;left:0;right:0;bottom:0;height:16%;background:rgba(255,255,255,.35);display:flex;align-items:center;padding:0 10px;gap:2px;overflow:hidden}
+#parade .p{font-size:52px;animation:idle 2.4s ease-in-out infinite}
+#parade .p.dance{animation:dance .4s ease-in-out infinite}
+@keyframes dance{0%,100%{transform:translateY(0) rotate(-6deg)}50%{transform:translateY(-16px) rotate(6deg)}}
+.confetti{position:absolute;font-size:30px;z-index:9;pointer-events:none;animation:fall 1.6s ease-in forwards}
+@keyframes fall{to{transform:translateY(105vh) rotate(320deg);opacity:.7}}
+#hud{position:absolute;top:8px;right:8px;z-index:20;display:flex;gap:6px;align-items:center}
+#hud button{border:none;border-radius:999px;padding:7px 13px;font-size:14px;background:rgba(255,255,255,.85);color:#555;box-shadow:0 2px 6px rgba(0,0,0,.15);cursor:pointer}
+#hud button.on{background:#ff8fb2;color:#fff}
+#status{position:absolute;top:8px;left:8px;z-index:20;background:rgba(255,255,255,.75);color:#666;font-size:12px;border-radius:999px;padding:6px 11px}
+#ver{position:absolute;bottom:4px;right:8px;z-index:20;font-size:11px;color:rgba(255,255,255,.85)}
+</style></head><body>
+<div id="status">🎙 こえを じゅんびちゅう…</div>
+<div id="hud"><button id="vMio" class="on">みお</button><button id="vYamato">やまと</button></div>
+<div class="cloud" style="top:4%;animation-duration:65s">☁️</div>
+<div class="cloud" style="top:13%;animation-duration:90s;animation-delay:-40s;font-size:44px">☁️</div>
+<div id="princess"><span class="face">👸</span><div id="bubble">だれか よんでみてね！</div></div>
+<div id="field"></div>
+<div id="parade"></div>
+<div id="ver">おしゃべりパレード chibi-tts試験 v1</div>
+<script type="module">
+const ITEMS=[
+ {e:"🐰",n:"うさぎ"},{e:"🐱",n:"ねこ"},{e:"🐶",n:"いぬ"},{e:"🐼",n:"ぱんだ"},
+ {e:"🦊",n:"きつね"},{e:"🐷",n:"ぶた"},{e:"🍓",n:"いちご"},{e:"🍌",n:"ばなな"}];
+const field=document.getElementById('field'),parade=document.getElementById('parade'),
+bubble=document.getElementById('bubble'),statusEl=document.getElementById('status'),
+princess=document.getElementById('princess');
+ITEMS.forEach((it,i)=>{const d=document.createElement('div');d.className='item';d.textContent=it.e;
+ d.style.animationDelay=(i*0.35)+'s';d.onclick=()=>tap(it,d);field.appendChild(d);});
+let voice='mio',speaker=null,engine='準備中',actx=null,speaking=false,pending=null,count=0;
+document.getElementById('vMio').onclick=e=>{voice='mio';e.target.classList.add('on');document.getElementById('vYamato').classList.remove('on');};
+document.getElementById('vYamato').onclick=e=>{voice='yamato';e.target.classList.add('on');document.getElementById('vMio').classList.remove('on');};
+async function init(){
+ try{
+  const t0=performance.now();
+  const mod=await import("./chibi/js/tts.mjs");
+  speaker=await mod.load("chibi-tts",{base:"./models"});
+  engine='chibi-tts';
+  statusEl.textContent=`🎙 chibi-tts じゅんびOK（${Math.round(performance.now()-t0)/1000}びょう）`;
+  say("やあ！　だれか　よんでみてね！");
+ }catch(err){
+  engine='端末の音声(代役)';statusEl.textContent='🎙 chibi よめず…端末の音声で代役ちゅう';console.warn('chibi load failed',err);
+ }}
+init();
+function playAudio(audio,sr){
+ actx=actx||new (window.AudioContext||window.webkitAudioContext)();
+ const buf=actx.createBuffer(1,audio.length,sr);buf.copyToChannel(audio,0);
+ const src=actx.createBufferSource();src.buffer=buf;src.connect(actx.destination);
+ princess.classList.add('talking');src.onended=()=>{princess.classList.remove('talking');speaking=false;if(pending){const p=pending;pending=null;say(p);}};
+ src.start();
+}
+async function say(text){
+ bubble.textContent=text;
+ if(speaking){pending=text;return;}
+ if(engine==='chibi-tts'&&speaker){
+  speaking=true;
+  setTimeout(()=>{ // 描画を先に進めてから同期合成する
+   try{const t0=performance.now();const {audio,sampleRate}=speaker.speak(text,{voice});
+    const ms=Math.round(performance.now()-t0);
+    window.__lastSpeak={engine,text,ms,voice};
+    statusEl.textContent=`🎙 chibi-tts「${voice}」合成 ${ms}ms`;
+    playAudio(audio,sampleRate);
+   }catch(e){console.warn(e);speaking=false;fallbackSay(text);}
+  },30);
+ }else fallbackSay(text);
+}
+function fallbackSay(text){
+ if(!('speechSynthesis' in window)){speaking=false;return;}
+ speaking=true;const u=new SpeechSynthesisUtterance(text);u.lang='ja-JP';u.rate=1.05;
+ u.onend=()=>{speaking=false;princess.classList.remove('talking');};
+ princess.classList.add('talking');speechSynthesis.speak(u);
+ window.__lastSpeak={engine:'fallback',text,ms:null,voice};
+}
+const PHRASES=[n=>`${n}、こんにちは！`,n=>`${n}が　やってきたよ！`,n=>`${n}、いっしょに　あそぼう！`,n=>`わあ、${n}だ！　かわいいね！`];
+function tap(it,el){
+ el.classList.remove('jump');void el.offsetWidth;el.classList.add('jump');
+ const p=document.createElement('span');p.className='p';p.textContent=it.e;parade.appendChild(p);
+ count++;
+ const names=[...parade.querySelectorAll('.p')].map((_,i)=>null);
+ if(count===6){
+   const all=paradeNames();confetti();
+   parade.querySelectorAll('.p').forEach(x=>x.classList.add('dance'));
+   say(`やったー！　${all}、みんな　あつまったよ！　パーティーの　はじまりだよ！`);
+ }else if(count===10){
+   say(`すごい！　いっぱい　あつまったね！　もういちど　はじめから　あそぼう！`);
+   setTimeout(()=>{parade.innerHTML='';count=0;},2500);
+ }else if(count>=3&&count%3===0){
+   say(`${paradeNames()}が　あつまったよ！　みんな　なかよし！`);
+ }else{
+   say(PHRASES[Math.floor(Math.random()*PHRASES.length)](it.n));
+ }
+}
+function paradeNames(){
+ // パレード内の絵文字から名前を引く
+ const es=[...parade.querySelectorAll('.p')].map(x=>x.textContent);
+ const ns=es.map(e=>{const f=ITEMS.find(i=>i.e===e);return f?f.n:e;});
+ if(ns.length<=3)return ns.join('と　');
+ return ns.slice(0,3).join('と　')+'たち';
+}
+function confetti(){
+ for(let i=0;i<26;i++){const c=document.createElement('div');c.className='confetti';
+  c.textContent=['🎉','✨','🌸','⭐','🎈'][i%5];c.style.left=(Math.random()*96)+'vw';c.style.top='-40px';
+  c.style.animationDelay=(Math.random()*0.5)+'s';document.body.appendChild(c);setTimeout(()=>c.remove(),2600);}
+}
+</script></body></html>
