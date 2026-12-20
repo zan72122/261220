@@ -40,7 +40,7 @@ body{font-family:"Hiragino Maru Gothic ProN","M PLUS Rounded 1c",sans-serif;back
 <div id="princess"><span class="face">👸</span><div id="bubble">だれか よんでみてね！</div></div>
 <div id="field"></div>
 <div id="parade"></div>
-<div id="ver">おしゃべりパレード chibi-tts試験 v1</div>
+<div id="ver">おしゃべりパレード chibi-tts試験 v2</div>
 <script type="module">
 const ITEMS=[
  {e:"🐰",n:"うさぎ"},{e:"🐱",n:"ねこ"},{e:"🐶",n:"いぬ"},{e:"🐼",n:"ぱんだ"},
@@ -51,8 +51,8 @@ princess=document.getElementById('princess');
 ITEMS.forEach((it,i)=>{const d=document.createElement('div');d.className='item';d.textContent=it.e;
  d.style.animationDelay=(i*0.35)+'s';d.onclick=()=>tap(it,d);field.appendChild(d);});
 let voice='mio',speaker=null,engine='準備中',actx=null,speaking=false,pending=null,count=0;
-document.getElementById('vMio').onclick=e=>{voice='mio';e.target.classList.add('on');document.getElementById('vYamato').classList.remove('on');};
-document.getElementById('vYamato').onclick=e=>{voice='yamato';e.target.classList.add('on');document.getElementById('vMio').classList.remove('on');};
+document.getElementById('vMio').onclick=e=>{unlockAudio();voice='mio';e.target.classList.add('on');document.getElementById('vYamato').classList.remove('on');};
+document.getElementById('vYamato').onclick=e=>{unlockAudio();voice='yamato';e.target.classList.add('on');document.getElementById('vMio').classList.remove('on');};
 async function init(){
  try{
   const t0=performance.now();
@@ -60,16 +60,27 @@ async function init(){
   speaker=await mod.load("chibi-tts",{base:"./models"});
   engine='chibi-tts';
   statusEl.textContent=`🎙 chibi-tts じゅんびOK（${Math.round(performance.now()-t0)/1000}びょう）`;
-  say("やあ！　だれか　よんでみてね！");
+  bubble.textContent="やあ！　だれか　よんでみてね！";
  }catch(err){
   engine='端末の音声(代役)';statusEl.textContent='🎙 chibi よめず…端末の音声で代役ちゅう';console.warn('chibi load failed',err);
  }}
 init();
-function playAudio(audio,sr){
- actx=actx||new (window.AudioContext||window.webkitAudioContext)();
+function unlockAudio(){
+ try{
+  actx=actx||new (window.AudioContext||window.webkitAudioContext)();
+  if(actx.state!=="running")actx.resume();
+ }catch(e){console.warn("audio unlock failed",e);}
+}
+async function playAudio(audio,sr){
+ unlockAudio();
+ try{await actx.resume();}catch(e){console.warn("audio resume failed",e);}
  const buf=actx.createBuffer(1,audio.length,sr);buf.copyToChannel(audio,0);
  const src=actx.createBufferSource();src.buffer=buf;src.connect(actx.destination);
- princess.classList.add('talking');src.onended=()=>{princess.classList.remove('talking');speaking=false;if(pending){const p=pending;pending=null;say(p);}};
+ princess.classList.add('talking');
+ let finished=false;
+ const finish=()=>{if(finished)return;finished=true;princess.classList.remove('talking');speaking=false;if(pending){const p=pending;pending=null;say(p);}};
+ src.onended=finish;
+ setTimeout(finish,(audio.length/sr+2)*1000); // never let a stuck context lock out later taps
  src.start();
 }
 async function say(text){
@@ -96,6 +107,7 @@ function fallbackSay(text){
 }
 const PHRASES=[n=>`${n}、こんにちは！`,n=>`${n}が　やってきたよ！`,n=>`${n}、いっしょに　あそぼう！`,n=>`わあ、${n}だ！　かわいいね！`];
 function tap(it,el){
+ unlockAudio();
  el.classList.remove('jump');void el.offsetWidth;el.classList.add('jump');
  const p=document.createElement('span');p.className='p';p.textContent=it.e;parade.appendChild(p);
  count++;
