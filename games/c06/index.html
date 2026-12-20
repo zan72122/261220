@@ -1,0 +1,3556 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>&#x2605;</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0f1118;
+    touch-action: none;
+    overscroll-behavior: none;
+    position: fixed;
+    inset: 0;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ============================================================
+  // 基準論理座標系と空間・対象物の数値仕様 (1200 x 840)
+  // ============================================================
+  const LOGICAL_W = 1200;
+  const LOGICAL_H = 840;
+
+  // 天井の5灯スポットライト仕様
+  const RAIL_Y = 22;
+  const RAIL_X1 = 205;
+  const RAIL_X2 = 995;
+  const FIXTURE_XS = [300, 450, 600, 750, 900];
+  const FIXTURE_PIVOT_Y = 28;
+
+  // 滑らかな光沢展示棚の仕様（くぼみ無し・手前縁ギリギリ配置）
+  const SHELF_CENTER_X = 600;
+  const SHELF_BACK_Y = 338;
+  const SHELF_BACK_X1 = 212;
+  const SHELF_BACK_X2 = 988;
+  const SHELF_FRONT_Y = 424;
+  const SHELF_FRONT_X1 = 166;
+  const SHELF_FRONT_X2 = 1034;
+  const SHELF_THICK = 24;   // Y = 424 ~ 448
+  const SHELF_LINE_Y = 408; // 手前の縁(424)ギリギリ寄りに配置し、ひと押しで落ちそうな危うさを見せる
+
+  // 星の手前押し落とし距離仕様（ひと押しで縁を越えて落下）
+  const EDGE_TIP_START = 6;   // 6px引いた時点で手前角を支点にグラッと傾き始める
+  const DROP_THRESHOLD = 30;  // 30pxのひと押しで棚の縁を越えて重力落下
+
+  // 床面仕様
+  const FLOOR_BACK_Y = 640;
+  const FLOOR_CENTER_Y = 724;
+
+  // クリスタル五芒星の3D寸法
+  const STAR_RADIUS = 48;
+  const STAR_INNER_R = 20.8;
+  const STAR_BEVEL_R = 35.5;
+  const STAR_BEVEL_INNER_R = 15.2;
+  const STAR_THICK_Z = 24;
+  const STAR_FOOT_OFFSET = STAR_RADIUS * Math.cos(Math.PI / 5); // 約38.83px
+
+  // 残数に応じた中央整列ピッチ・王冠の段階拡大サイズ（残1個で初期の約2.85倍の大王冠＋後光）
+  const STAGE_SPECS = {
+    5: { pitch: 150, crownW: 54,  crownH: 36,  spires: 3, rings: 0, halos: 0, rays: 0,  gemR: 0,    beamSpread: 1.00, beamBoost: 1.00, ambient: 0.96 },
+    4: { pitch: 140, crownW: 74,  crownH: 50,  spires: 3, rings: 1, halos: 0, rays: 0,  gemR: 6.4,  beamSpread: 0.92, beamBoost: 1.14, ambient: 0.78 },
+    3: { pitch: 132, crownW: 96,  crownH: 66,  spires: 5, rings: 1, halos: 1, rays: 0,  gemR: 7.8,  beamSpread: 0.85, beamBoost: 1.30, ambient: 0.60 },
+    2: { pitch: 138, crownW: 122, crownH: 85,  spires: 5, rings: 2, halos: 2, rays: 6,  gemR: 9.4,  beamSpread: 0.78, beamBoost: 1.50, ambient: 0.42 },
+    1: { pitch: 0,   crownW: 154, crownH: 106, spires: 7, rings: 2, halos: 3, rays: 12, gemR: 11.4, beamSpread: 0.72, beamBoost: 1.85, ambient: 0.25 },
+    0: { pitch: 0,   crownW: 0,   crownH: 0,   spires: 0, rings: 0, halos: 0, rays: 0,  gemR: 0,    beamSpread: 0.00, beamBoost: 0.00, ambient: 0.14 }
+  };
+
+  // 世界に5個だけの新品クリスタル固有カラー定義
+  const STAR_PALETTES = [
+    {
+      id: 'ruby',
+      initX: 300,
+      noteFreq: 880.00, // A5
+      core: '#8f0a2c',
+      mid: '#f21d53',
+      bright: '#ff80a2',
+      refractA: '#ffc4d4',
+      refractB: '#ffdca8',
+      rgb: [242, 29, 83],
+      deepRgb: [143, 10, 44],
+      lightRgb: [255, 152, 180],
+      matteRgb: [212, 132, 152]
+    },
+    {
+      id: 'sapphire',
+      initX: 450,
+      noteFreq: 987.77, // B5
+      core: '#0c3696',
+      mid: '#2078ff',
+      bright: '#82c6ff',
+      refractA: '#c4ecff',
+      refractB: '#d6c7ff',
+      rgb: [32, 120, 255],
+      deepRgb: [12, 54, 150],
+      lightRgb: [152, 210, 255],
+      matteRgb: [128, 162, 216]
+    },
+    {
+      id: 'emerald',
+      initX: 600,
+      noteFreq: 1108.73, // C#6
+      core: '#066b3e',
+      mid: '#10d47a',
+      bright: '#78faca',
+      refractA: '#c4ffe8',
+      refractB: '#e8ffb2',
+      rgb: [16, 212, 122],
+      deepRgb: [6, 107, 62],
+      lightRgb: [145, 250, 200],
+      matteRgb: [126, 194, 162]
+    },
+    {
+      id: 'citrine',
+      initX: 750,
+      noteFreq: 1318.51, // E6
+      core: '#b56602',
+      mid: '#ffc414',
+      bright: '#ffeb82',
+      refractA: '#fff8c8',
+      refractB: '#ffddb5',
+      rgb: [255, 196, 20],
+      deepRgb: [181, 102, 2],
+      lightRgb: [255, 238, 152],
+      matteRgb: [218, 192, 128]
+    },
+    {
+      id: 'amethyst',
+      initX: 900,
+      noteFreq: 1479.98, // F#6
+      core: '#58139e',
+      mid: '#a64aff',
+      bright: '#d8a3ff',
+      refractA: '#f2d6ff',
+      refractB: '#ffc0ec',
+      rgb: [166, 74, 255],
+      deepRgb: [88, 19, 158],
+      lightRgb: [222, 176, 255],
+      matteRgb: [174, 140, 210]
+    }
+  ];
+
+  // ============================================================
+  // 擬似乱数 (mulberry32) と数値安全ユーティリティ
+  // ============================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rng = mulberry32(20261225);
+  const randRange = (min, max) => min + (max - min) * rng();
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const easeOutCubic = t => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInOutCubic = t => {
+    const x = clamp(t, 0, 1);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+  const easeOutBackSafe = t => {
+    if (!(t > 0)) return 0;
+    if (t >= 1) return 1;
+    const c1 = 2.05;
+    const c3 = c1 + 1;
+    return Math.max(0, 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2));
+  };
+
+  function mixRgbStr(rgbA, rgbB, t, alpha = 1) {
+    const k = clamp(Number.isFinite(t) ? t : 0, 0, 1);
+    const r = Math.round(lerp(rgbA[0], rgbB[0], k));
+    const g = Math.round(lerp(rgbA[1], rgbB[1], k));
+    const b = Math.round(lerp(rgbA[2], rgbB[2], k));
+    const a = clamp(Number.isFinite(alpha) ? alpha : 1, 0, 1);
+    return a >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a.toFixed(3)})`;
+  }
+
+  // ============================================================
+  // Canvas 2D 安全描画ラッパー
+  // ============================================================
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  function safeRadialGrad(x0, y0, r0, x1, y1, r1) {
+    const sx0 = Number.isFinite(x0) ? x0 : 0;
+    const sy0 = Number.isFinite(y0) ? y0 : 0;
+    const sr0 = Number.isFinite(r0) ? Math.max(0, r0) : 0;
+    const sx1 = Number.isFinite(x1) ? x1 : sx0;
+    const sy1 = Number.isFinite(y1) ? y1 : sy0;
+    const sr1 = Number.isFinite(r1) ? Math.max(sr0 + 0.001, r1) : sr0 + 0.001;
+    return ctx.createRadialGradient(sx0, sy0, sr0, sx1, sy1, sr1);
+  }
+
+  function safeLinearGrad(x0, y0, x1, y1) {
+    const sx0 = Number.isFinite(x0) ? x0 : 0;
+    const sy0 = Number.isFinite(y0) ? y0 : 0;
+    const sx1 = Number.isFinite(x1) ? x1 : sx0;
+    let sy1 = Number.isFinite(y1) ? y1 : sy0 + 1;
+    if (sx0 === sx1 && sy0 === sy1) sy1 = sy0 + 0.01;
+    return ctx.createLinearGradient(sx0, sy0, sx1, sy1);
+  }
+
+  function safeArc(x, y, r, startAngle = 0, endAngle = Math.PI * 2, ccw = false) {
+    const sr = Number.isFinite(r) ? Math.max(0, r) : 0;
+    if (sr <= 0) return;
+    ctx.arc(x, y, sr, startAngle, endAngle, ccw);
+  }
+
+  function safeEllipse(x, y, rx, ry, rot = 0, startAngle = 0, endAngle = Math.PI * 2, ccw = false) {
+    const srx = Number.isFinite(rx) ? Math.max(0, rx) : 0;
+    const sry = Number.isFinite(ry) ? Math.max(0, ry) : 0;
+    if (srx <= 0 || sry <= 0) return;
+    ctx.ellipse(x, y, srx, sry, rot, startAngle, endAngle, ccw);
+  }
+
+  // ============================================================
+  // エッジを完全にぼかしたソフトスポットライト光束テクスチャの事前生成
+  // ============================================================
+  const BEAM_TEX_W = 240;
+  const BEAM_TEX_H = 480;
+  const beamCanvas = document.createElement('canvas');
+  beamCanvas.width = BEAM_TEX_W;
+  beamCanvas.height = BEAM_TEX_H;
+  (() => {
+    const bCtx = beamCanvas.getContext('2d');
+    const img = bCtx.createImageData(BEAM_TEX_W, BEAM_TEX_H);
+    const data = img.data;
+    const halfTexW = (BEAM_TEX_W - 1) * 0.5;
+
+    for (let py = 0; py < BEAM_TEX_H; py++) {
+      const v = py / (BEAM_TEX_H - 1);
+      // 口元から裾へ向かって滑らかに広がる円錐幅
+      const coneHalfW = 0.075 + 0.905 * Math.pow(v, 0.93);
+      // 口元のソフトな立ち上がりと距離に応じた自然な減衰
+      const topEntry = clamp(v / 0.032, 0, 1);
+      const longFade = Math.pow(1 - v, 1.22);
+      const rowGain = topEntry * longFade;
+
+      for (let px = 0; px < BEAM_TEX_W; px++) {
+        const u = (px - halfTexW) / halfTexW;
+        const d = Math.abs(u) / coneHalfW;
+        const idx = (py * BEAM_TEX_W + px) * 4;
+
+        if (d >= 1.0) {
+          data[idx + 3] = 0;
+          continue;
+        }
+        // ガウス曲線に近い余弦べき乗で左右エッジの境界を完全にゼロへぼかす
+        const softBell = Math.pow(Math.cos(d * Math.PI * 0.5), 2.85);
+        const innerCore = Math.pow(Math.max(0, 1 - d * 1.45), 3.2) * 0.42;
+        const intensity = clamp((softBell * 0.78 + innerCore) * rowGain, 0, 1);
+
+        data[idx]     = 255;
+        data[idx + 1] = Math.round(lerp(236, 250, innerCore));
+        data[idx + 2] = Math.round(lerp(192, 232, innerCore));
+        data[idx + 3] = Math.round(intensity * 255);
+      }
+    }
+    bCtx.putImageData(img, 0, 0);
+  })();
+
+  // ============================================================
+  // Lyria 4 BGM ループ再生＆ダッキング管理エンジン（追加モジュール）
+  // ============================================================
+  class BgmController {
+    constructor() {
+      this.SRC = 'bgm_main.mp3';
+      this.BASE_GAIN = 0.35;
+      this.LOOP_START = 0.030;
+      this.LOOP_END = 89.850;
+      this.CROSSFADE_SEC = 2.40;
+      this.INITIAL_FADE_SEC = 0.60;
+
+      this.ctx = null;
+      this.masterGain = null;
+      this.started = false;
+
+      // Web Audio モード用 (HTTP/HTTPS・iPad Safari等で正確なGainNode制御とサンプル精度クロスフェードを実現)
+      this.isFileProtocol = (window.location && window.location.protocol === 'file:');
+      this.rawArrayBuffer = null;
+      this.audioBuffer = null;
+      this.decoding = false;
+      this.webAudioScheduled = false;
+      this.nextCycleStartTime = 0;
+      this.activeNodes = [];
+
+      // HTMLAudioElement フォールバックモード用 (file:// 直開き時でもCORSに阻まれずクロスフェード再生)
+      this.useHtmlFallback = this.isFileProtocol;
+      this.htmlDecks = null;
+      this.activeDeckIdx = 0;
+      this.htmlPlaying = false;
+      this.htmlElapsed = 0;
+      this.isHtmlCrossfading = false;
+      this.htmlXfadeT = 0;
+
+      // ダッキング状態管理
+      this.duckEvents = [];
+      this.continuousDuck = 1.0;
+      this.currentDuck = 1.0;
+
+      if (!this.useHtmlFallback) {
+        this._prefetchBuffer();
+      } else {
+        this._prepareHtmlDecks();
+      }
+    }
+
+    _prefetchBuffer() {
+      fetch(this.SRC)
+        .then(res => {
+          if (!res.ok) throw new Error('BGM fetch error');
+          return res.arrayBuffer();
+        })
+        .then(buf => {
+          this.rawArrayBuffer = buf;
+          if (this.started && this.ctx && !this.audioBuffer && !this.decoding) {
+            this._decodeAndStartWebAudio();
+          }
+        })
+        .catch(() => {
+          this.useHtmlFallback = true;
+          this._prepareHtmlDecks();
+          if (this.started && !this.htmlPlaying) {
+            this._startHtmlPlayback();
+          }
+        });
+    }
+
+    _prepareHtmlDecks() {
+      if (this.htmlDecks) return;
+      const createDeck = () => {
+        const a = new Audio();
+        a.src = this.SRC;
+        a.preload = 'auto';
+        a.loop = false;
+        a.playsInline = true;
+        a.volume = 0;
+        return a;
+      };
+      this.htmlDecks = [createDeck(), createDeck()];
+    }
+
+    _seekDeckSafely(audioEl, targetTime) {
+      try {
+        if (audioEl.readyState >= 1) {
+          audioEl.currentTime = targetTime;
+        } else {
+          const onMeta = () => {
+            audioEl.removeEventListener('loadedmetadata', onMeta);
+            try { audioEl.currentTime = targetTime; } catch (_) {}
+          };
+          audioEl.addEventListener('loadedmetadata', onMeta);
+        }
+      } catch (_) {}
+    }
+
+    _startHtmlPlayback() {
+      this._prepareHtmlDecks();
+      if (this.htmlPlaying) return;
+      this.htmlPlaying = true;
+      this.activeDeckIdx = 0;
+      this.htmlElapsed = 0;
+      this.isHtmlCrossfading = false;
+      this.htmlXfadeT = 0;
+
+      const d0 = this.htmlDecks[0];
+      const d1 = this.htmlDecks[1];
+
+      this._seekDeckSafely(d0, this.LOOP_START);
+      d0.volume = 0;
+      const p0 = d0.play();
+      if (p0 && p0.catch) {
+        p0.catch(() => {
+          this.htmlPlaying = false;
+        });
+      }
+
+      // 次周クロスフェード用デッキも同じユーザージェスチャ内でアンロック
+      d1.muted = true;
+      const p1 = d1.play();
+      if (p1 && p1.then) {
+        p1.then(() => {
+          d1.pause();
+          d1.muted = false;
+          this._seekDeckSafely(d1, this.LOOP_START);
+        }).catch(() => {
+          d1.muted = false;
+        });
+      } else {
+        d1.muted = false;
+      }
+    }
+
+    _decodeAndStartWebAudio() {
+      if (!this.ctx || !this.rawArrayBuffer || this.decoding || this.audioBuffer) return;
+      this.decoding = true;
+      const copyBuf = this.rawArrayBuffer.slice(0);
+      this.ctx.decodeAudioData(
+        copyBuf,
+        decoded => {
+          this.decoding = false;
+          this.audioBuffer = decoded;
+          if (this.started && !this.webAudioScheduled) {
+            this._startWebAudioLoop();
+          }
+        },
+        () => {
+          this.decoding = false;
+          this.useHtmlFallback = true;
+          this._prepareHtmlDecks();
+          if (this.started && !this.htmlPlaying) {
+            this._startHtmlPlayback();
+          }
+        }
+      );
+    }
+
+    _getLoopBounds(totalDuration) {
+      const dur = Number.isFinite(totalDuration) && totalDuration > 10 ? totalDuration : 90.216;
+      const start = Math.min(this.LOOP_START, dur * 0.01);
+      const end = Math.max(start + 5.0, Math.min(this.LOOP_END, dur - 0.22));
+      const xfade = Math.min(this.CROSSFADE_SEC, (end - start) * 0.25);
+      return { start, end, xfade, advance: (end - start) - xfade };
+    }
+
+    _scheduleWebAudioCycle(startTime, isInitial) {
+      if (!this.ctx || !this.audioBuffer || !this.masterGain) return;
+      const bounds = this._getLoopBounds(this.audioBuffer.duration);
+      const playDuration = bounds.end - bounds.start;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.audioBuffer;
+      const deckGain = this.ctx.createGain();
+
+      src.connect(deckGain);
+      deckGain.connect(this.masterGain);
+
+      // フェードイン（初回タップ時は0.60秒ソフト立ち上がり、2周目以降は2.40秒イコールパワークロスフェード）
+      if (isInitial) {
+        deckGain.gain.setValueAtTime(0.0001, startTime);
+        deckGain.gain.linearRampToValueAtTime(1.0, startTime + this.INITIAL_FADE_SEC);
+      } else {
+        const steps = 8;
+        deckGain.gain.setValueAtTime(0.0, startTime);
+        for (let i = 1; i <= steps; i++) {
+          const u = i / steps;
+          const wIn = Math.sin(u * Math.PI * 0.5);
+          deckGain.gain.linearRampToValueAtTime(wIn, startTime + u * bounds.xfade);
+        }
+      }
+
+      // 終盤の2.40秒イコールパワーフェードアウト (87.450s ~ 89.850s)
+      const fadeOutStart = startTime + bounds.advance;
+      const outSteps = 8;
+      deckGain.gain.setValueAtTime(1.0, fadeOutStart);
+      for (let i = 1; i <= outSteps; i++) {
+        const u = i / outSteps;
+        const wOut = Math.cos(u * Math.PI * 0.5);
+        deckGain.gain.linearRampToValueAtTime(wOut, fadeOutStart + u * bounds.xfade);
+      }
+
+      src.start(startTime, bounds.start, playDuration + 0.04);
+      this.nextCycleStartTime = fadeOutStart;
+
+      const entry = { src, deckGain };
+      this.activeNodes.push(entry);
+      src.onended = () => {
+        const idx = this.activeNodes.indexOf(entry);
+        if (idx >= 0) this.activeNodes.splice(idx, 1);
+        try {
+          src.disconnect();
+          deckGain.disconnect();
+        } catch (_) {}
+      };
+    }
+
+    _startWebAudioLoop() {
+      if (!this.ctx || !this.audioBuffer || this.webAudioScheduled) return;
+      if (!this.masterGain) {
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.setValueAtTime(this.BASE_GAIN * this.currentDuck, this.ctx.currentTime);
+        this.masterGain.connect(this.ctx.destination);
+      }
+      this.webAudioScheduled = true;
+      const t0 = this.ctx.currentTime + 0.015;
+      this._scheduleWebAudioCycle(t0, true);
+    }
+
+    onUserGesture(audioCtx) {
+      if (audioCtx && !this.ctx) {
+        this.ctx = audioCtx;
+      }
+      if (!this.started) {
+        this.started = true;
+        if (this.useHtmlFallback) {
+          this._startHtmlPlayback();
+        } else {
+          if (this.ctx && !this.masterGain) {
+            this.masterGain = this.ctx.createGain();
+            this.masterGain.gain.setValueAtTime(this.BASE_GAIN * this.currentDuck, this.ctx.currentTime);
+            this.masterGain.connect(this.ctx.destination);
+          }
+          if (this.audioBuffer) {
+            this._startWebAudioLoop();
+          } else if (this.rawArrayBuffer) {
+            this._decodeAndStartWebAudio();
+          }
+        }
+        return;
+      }
+
+      // 2回目以降のタップ時：スリープ復帰等で停止していた場合の安全な再開保証
+      if (this.useHtmlFallback) {
+        if (!this.htmlPlaying) {
+          this._startHtmlPlayback();
+        } else if (this.htmlDecks) {
+          const activeDeck = this.htmlDecks[this.activeDeckIdx];
+          if (activeDeck && activeDeck.paused) {
+            activeDeck.play().catch(() => {});
+          }
+        }
+      }
+    }
+
+    triggerDuck(minRatio, attackSec, holdSec, releaseSec) {
+      this.duckEvents.push({
+        minRatio: clamp(minRatio, 0.1, 1.0),
+        attack: Math.max(0.005, attackSec),
+        hold: Math.max(0, holdSec),
+        release: Math.max(0.05, releaseSec),
+        age: 0
+      });
+    }
+
+    setContinuousDuck(ratio) {
+      this.continuousDuck = clamp(Number.isFinite(ratio) ? ratio : 1.0, 0.2, 1.0);
+    }
+
+    update(dt) {
+      // 1. ダッキング目標倍率の算出（複数効果音の重なり時は最も深いダッキングを滑らかに優先）
+      let desiredDuck = this.continuousDuck;
+      for (let i = this.duckEvents.length - 1; i >= 0; i--) {
+        const ev = this.duckEvents[i];
+        ev.age += dt;
+        const totalDur = ev.attack + ev.hold + ev.release;
+        if (ev.age >= totalDur) {
+          this.duckEvents.splice(i, 1);
+          continue;
+        }
+        let r = 1.0;
+        if (ev.age < ev.attack) {
+          r = lerp(1.0, ev.minRatio, easeOutCubic(ev.age / ev.attack));
+        } else if (ev.age < ev.attack + ev.hold) {
+          r = ev.minRatio;
+        } else {
+          const u = (ev.age - ev.attack - ev.hold) / ev.release;
+          r = lerp(ev.minRatio, 1.0, easeInOutCubic(u));
+        }
+        if (r < desiredDuck) desiredDuck = r;
+      }
+
+      const smoothRate = desiredDuck < this.currentDuck ? 42.0 : 7.5;
+      this.currentDuck = lerp(this.currentDuck, desiredDuck, 1 - Math.exp(-dt * smoothRate));
+      const effectiveGain = this.BASE_GAIN * this.currentDuck;
+
+      if (!this.started) return;
+
+      // 2. Web Audio モード時のゲイン反映＆次周クロスフェード先行スケジュール
+      if (!this.useHtmlFallback) {
+        if (this.ctx && this.masterGain) {
+          this.masterGain.gain.setTargetAtTime(effectiveGain, this.ctx.currentTime, 0.018);
+        }
+        if (this.webAudioScheduled && this.ctx && this.audioBuffer) {
+          const now = this.ctx.currentTime;
+          if (now > this.nextCycleStartTime + this.CROSSFADE_SEC + 0.5) {
+            // 長時間のバックグラウンド待機からの復帰時
+            this._scheduleWebAudioCycle(now + 0.02, true);
+          } else if (now + 1.5 >= this.nextCycleStartTime) {
+            this._scheduleWebAudioCycle(this.nextCycleStartTime, false);
+          }
+        }
+        return;
+      }
+
+      // 3. HTMLAudioElement フォールバックモード時のゲイン反映＆2.40秒クロスフェードループ制御
+      if (this.htmlPlaying && this.htmlDecks) {
+        this.htmlElapsed += dt;
+        const initFade = clamp(this.htmlElapsed / this.INITIAL_FADE_SEC, 0, 1);
+        const activeDeck = this.htmlDecks[this.activeDeckIdx];
+        const standbyDeck = this.htmlDecks[1 - this.activeDeckIdx];
+        const bounds = this._getLoopBounds(activeDeck.duration);
+        const crossfadePoint = bounds.end - bounds.xfade;
+
+        if (!this.isHtmlCrossfading) {
+          if (activeDeck.currentTime >= crossfadePoint) {
+            this.isHtmlCrossfading = true;
+            this.htmlXfadeT = 0;
+            this._seekDeckSafely(standbyDeck, bounds.start);
+            standbyDeck.volume = 0;
+            standbyDeck.play().catch(() => {});
+          } else if (activeDeck.ended || activeDeck.currentTime >= bounds.end) {
+            this._seekDeckSafely(activeDeck, bounds.start);
+            activeDeck.play().catch(() => {});
+          }
+          activeDeck.volume = clamp(effectiveGain * initFade, 0, 1);
+        } else {
+          this.htmlXfadeT = Math.min(1, this.htmlXfadeT + dt / bounds.xfade);
+          const wOut = Math.cos(this.htmlXfadeT * Math.PI * 0.5);
+          const wIn = Math.sin(this.htmlXfadeT * Math.PI * 0.5);
+          activeDeck.volume = clamp(effectiveGain * initFade * wOut, 0, 1);
+          standbyDeck.volume = clamp(effectiveGain * initFade * wIn, 0, 1);
+
+          if (this.htmlXfadeT >= 1) {
+            activeDeck.pause();
+            activeDeck.volume = 0;
+            this.activeDeckIdx = 1 - this.activeDeckIdx;
+            this.isHtmlCrossfading = false;
+          }
+        }
+      }
+    }
+  }
+
+  const bgm = new BgmController();
+
+  // ============================================================
+  // Web Audio API プロシージャル音響合成エンジン（既存音を一切削除・改変せず維持）
+  // ============================================================
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.noiseBuffer = null;
+      this.reverbNode = null;
+      this.frictionSource = null;
+      this.frictionFilter = null;
+      this.frictionGain = null;
+      this.ambientMaster = null;
+      this.ambientOscs = [];
+      this.ambientStopped = false;
+      this.ambientTimer = 0;
+    }
+
+    init() {
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+        bgm.onUserGesture(this.ctx);
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) {
+        bgm.onUserGesture(null);
+        return;
+      }
+      this.ctx = new AC();
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+
+      const silent = this.ctx.createBuffer(1, 1, 22050);
+      const src = this.ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(this.ctx.destination);
+      src.start(0);
+
+      bgm.onUserGesture(this.ctx);
+
+      const sr = this.ctx.sampleRate;
+      const len = sr * 2;
+      this.noiseBuffer = this.ctx.createBuffer(1, len, sr);
+      const data = this.noiseBuffer.getChannelData(0);
+      let nSeed = 13579;
+      for (let i = 0; i < len; i++) {
+        nSeed = (nSeed * 16807) % 2147483647;
+        data[i] = (nSeed / 2147483647) * 2 - 1;
+      }
+
+      const irLen = Math.floor(sr * 1.45);
+      const irBuf = this.ctx.createBuffer(2, irLen, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const chData = irBuf.getChannelData(ch);
+        for (let i = 0; i < irLen; i++) {
+          const t = i / sr;
+          const env = Math.exp(-t * 3.3) * (1 - Math.exp(-t * 45));
+          nSeed = (nSeed * 16807) % 2147483647;
+          const wn = (nSeed / 2147483647) * 2 - 1;
+          chData[i] = wn * env * 0.45;
+        }
+      }
+      this.reverbNode = this.ctx.createConvolver();
+      this.reverbNode.buffer = irBuf;
+      const revFilter = this.ctx.createBiquadFilter();
+      revFilter.type = 'highpass';
+      revFilter.frequency.value = 900;
+      const revGain = this.ctx.createGain();
+      revGain.gain.value = 0.35;
+      this.reverbNode.connect(revFilter);
+      revFilter.connect(revGain);
+      revGain.connect(this.ctx.destination);
+
+      this.frictionSource = this.ctx.createBufferSource();
+      this.frictionSource.buffer = this.noiseBuffer;
+      this.frictionSource.loop = true;
+      this.frictionFilter = this.ctx.createBiquadFilter();
+      this.frictionFilter.type = 'bandpass';
+      this.frictionFilter.frequency.value = 1750;
+      this.frictionFilter.Q.value = 2.6;
+      this.frictionGain = this.ctx.createGain();
+      this.frictionGain.gain.value = 0.0;
+      this.frictionSource.connect(this.frictionFilter);
+      this.frictionFilter.connect(this.frictionGain);
+      this.frictionGain.connect(this.ctx.destination);
+      this.frictionSource.start(0);
+
+      if (!this.ambientStopped) {
+        this.ambientMaster = this.ctx.createGain();
+        this.ambientMaster.gain.setValueAtTime(0.0001, this.ctx.currentTime);
+        this.ambientMaster.gain.linearRampToValueAtTime(0.014, this.ctx.currentTime + 1.2);
+        this.ambientMaster.connect(this.ctx.destination);
+
+        const ambFreqs = [1760, 2217.46, 2637.02, 3520];
+        ambFreqs.forEach((f, idx) => {
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          const lfo = this.ctx.createOscillator();
+          const lfoG = this.ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = f;
+          g.gain.value = 0.16 / (idx + 1);
+          lfo.type = 'sine';
+          lfo.frequency.value = 0.18 + idx * 0.07;
+          lfoG.gain.value = 0.08 / (idx + 1);
+          lfo.connect(lfoG);
+          lfoG.connect(g.gain);
+          osc.connect(g);
+          g.connect(this.ambientMaster);
+          osc.start();
+          lfo.start();
+          this.ambientOscs.push(osc, lfo);
+        });
+      }
+    }
+
+    setFriction(speedNorm, overhangNorm) {
+      bgm.setContinuousDuck(speedNorm > 0.04 ? clamp(1 - speedNorm * 0.28, 0.72, 1.0) : 1.0);
+      if (!this.ctx || !this.frictionGain) return;
+      const now = this.ctx.currentTime;
+      const targetGain = clamp(speedNorm * 0.034, 0, 0.038);
+      const targetFreq = 1400 + overhangNorm * 820 + speedNorm * 420;
+      this.frictionGain.gain.setTargetAtTime(targetGain, now, 0.025);
+      this.frictionFilter.frequency.setTargetAtTime(targetFreq, now, 0.03);
+    }
+
+    playStarTap(baseFreq) {
+      bgm.triggerDuck(0.55, 0.020, 0.32, 0.50);
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const partials = [
+        { ratio: 1.0,   amp: 0.14,  decay: 0.65 },
+        { ratio: 2.0,   amp: 0.055, decay: 0.42 },
+        { ratio: 2.756, amp: 0.045, decay: 0.34 },
+        { ratio: 4.18,  amp: 0.022, decay: 0.20 }
+      ];
+      partials.forEach(p => {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(baseFreq * p.ratio, now);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(p.amp, now + 0.004);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + p.decay);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        if (this.reverbNode) gain.connect(this.reverbNode);
+        osc.start(now);
+        osc.stop(now + p.decay + 0.03);
+      });
+    }
+
+    playShatter(baseFreq, isLast) {
+      bgm.triggerDuck(0.34, 0.025, isLast ? 0.90 : 0.65, 0.85);
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+
+      const snapSrc = this.ctx.createBufferSource();
+      snapSrc.buffer = this.noiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 2150;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'peaking';
+      bp.frequency.value = 4350;
+      bp.gain.value = 7.5;
+      const snapGain = this.ctx.createGain();
+      snapGain.gain.setValueAtTime(0.0001, now);
+      snapGain.gain.linearRampToValueAtTime(0.25, now + 0.003);
+      snapGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
+
+      snapSrc.connect(hp);
+      hp.connect(bp);
+      bp.connect(snapGain);
+      snapGain.connect(this.ctx.destination);
+      if (this.reverbNode) snapGain.connect(this.reverbNode);
+      snapSrc.start(now, (now * 0.37) % 1.2, 0.11);
+
+      const ratios = [1.0, 1.33, 1.62, 2.14, 2.58, 3.12, 3.74, 4.35, 4.92];
+      const count = 22;
+      for (let i = 0; i < count; i++) {
+        const delay = i === 0 ? 0 : 0.006 + Math.pow(i / count, 1.72) * 0.50;
+        const t0 = now + delay;
+        const freq = Math.min(8000, (baseFreq * 1.15) * ratios[(i * 3) % ratios.length] * (0.93 + (i % 5) * 0.036));
+        const amp = (i < 3 ? 0.105 : 0.055) * Math.pow(1 - i / (count + 2), 0.88);
+        const dur = (isLast ? 0.25 : 0.17) * (0.7 + ((i * 7) % 5) * 0.1);
+
+        const osc = this.ctx.createOscillator();
+        const osc2 = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc2.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t0);
+        osc2.frequency.setValueAtTime(freq * 1.51, t0);
+
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.linearRampToValueAtTime(amp, t0 + 0.002);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+        const g2 = this.ctx.createGain();
+        g2.gain.value = 0.28;
+
+        osc.connect(g);
+        osc2.connect(g2);
+        g2.connect(g);
+        g.connect(this.ctx.destination);
+        if (this.reverbNode) {
+          if (isLast) {
+            const extraRev = this.ctx.createGain();
+            extraRev.gain.value = 1.65;
+            g.connect(extraRev);
+            extraRev.connect(this.reverbNode);
+          } else {
+            g.connect(this.reverbNode);
+          }
+        }
+        osc.start(t0);
+        osc2.start(t0);
+        osc.stop(t0 + dur + 0.02);
+        osc2.stop(t0 + dur + 0.02);
+      }
+    }
+
+    playCrownUpgradeChime(remainingCount) {
+      if (remainingCount > 0) {
+        bgm.triggerDuck(0.42, 0.035, remainingCount === 1 ? 1.25 : 0.85, 0.80);
+      }
+      if (!this.ctx || remainingCount <= 0) return;
+      const now = this.ctx.currentTime;
+      const chordSets = {
+        4: { notes: [523.25, 783.99], harmonics: [1, 2], dur: 0.78, gain: 0.078 },
+        3: { notes: [587.33, 739.99, 880.00], harmonics: [1, 2, 3], dur: 0.98, gain: 0.085 },
+        2: { notes: [659.25, 830.61, 987.77, 1318.51], harmonics: [1, 2, 2.99, 4], dur: 1.20, gain: 0.092 },
+        1: { notes: [523.25, 659.25, 783.99, 987.77, 1174.66, 1567.98], harmonics: [1, 2, 3, 4.02, 5], dur: 1.75, gain: 0.102 }
+      };
+      const spec = chordSets[remainingCount];
+      if (!spec) return;
+
+      spec.notes.forEach((freq, nIdx) => {
+        const t0 = now + nIdx * 0.038;
+        spec.harmonics.forEach((h, hIdx) => {
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = hIdx === 0 ? 'sine' : 'triangle';
+          osc.frequency.setValueAtTime(freq * h, t0);
+          const peak = (spec.gain / Math.pow(hIdx + 1, 1.25)) * (1 - nIdx * 0.06);
+          const d = spec.dur / (1 + hIdx * 0.28);
+          g.gain.setValueAtTime(0.0001, t0);
+          g.gain.linearRampToValueAtTime(Math.max(0.002, peak), t0 + 0.012);
+          g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+          osc.connect(g);
+          g.connect(this.ctx.destination);
+          if (this.reverbNode) g.connect(this.reverbNode);
+          osc.start(t0);
+          osc.stop(t0 + d + 0.04);
+        });
+      });
+    }
+
+    stopAmbientImmediately() {
+      this.ambientStopped = true;
+      if (!this.ctx || !this.ambientMaster) return;
+      const now = this.ctx.currentTime;
+      this.ambientMaster.gain.cancelScheduledValues(now);
+      this.ambientMaster.gain.setValueAtTime(this.ambientMaster.gain.value, now);
+      this.ambientMaster.gain.linearRampToValueAtTime(0.0, now + 0.018);
+      const oscs = this.ambientOscs.slice();
+      this.ambientOscs.length = 0;
+      setTimeout(() => {
+        oscs.forEach(o => {
+          try { o.stop(); o.disconnect(); } catch (_) {}
+        });
+      }, 60);
+    }
+
+    updateAmbient(dt, remainingCount, idleStageFactor) {
+      if (!this.ctx || this.ambientStopped || !this.ambientMaster || remainingCount <= 0) return;
+      this.ambientTimer += dt;
+      if (this.ambientTimer < 0.1) return;
+      this.ambientTimer = 0;
+      const base = 0.012 + (5 - remainingCount) * 0.0022 + idleStageFactor * 0.007;
+      this.ambientMaster.gain.setTargetAtTime(base, this.ctx.currentTime, 0.25);
+    }
+
+    playDryShardClink() {
+      bgm.triggerDuck(0.65, 0.018, 0.14, 0.35);
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const freqs = [3150 + Math.random() * 480, 4680 + Math.random() * 620];
+      freqs.forEach((f, idx) => {
+        const t0 = now + idx * 0.024;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t0);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.88, t0 + 0.045);
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.linearRampToValueAtTime(0.055 - idx * 0.015, t0 + 0.0015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.05);
+        osc.connect(g);
+        g.connect(this.ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.06);
+      });
+    }
+
+    playDryShelfKnock() {
+      bgm.triggerDuck(0.65, 0.018, 0.14, 0.35);
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(285, now);
+      osc.frequency.exponentialRampToValueAtTime(125, now + 0.048);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.062);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.07);
+
+      const clickSrc = this.ctx.createBufferSource();
+      clickSrc.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 720;
+      bp.Q.value = 2.2;
+      const cg = this.ctx.createGain();
+      cg.gain.setValueAtTime(0.055, now);
+      cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.024);
+      clickSrc.connect(bp);
+      bp.connect(cg);
+      cg.connect(this.ctx.destination);
+      clickSrc.start(now, 0.2, 0.03);
+    }
+  }
+
+  const sound = new SoundEngine();
+
+  // ============================================================
+  // 床一面の2D局所重なりマップ（横幅いっぱい x 床奥行き全域）
+  // ============================================================
+  const GRID_COLS = 80;
+  const GRID_ROWS = 14;
+  const floorPileGrid = new Float32Array(GRID_COLS * GRID_ROWS);
+
+  function getFloorCellIndices(x, y) {
+    const col = clamp(Math.floor(((x + 120) / (LOGICAL_W + 240)) * GRID_COLS), 0, GRID_COLS - 1);
+    const row = clamp(Math.floor(((y - FLOOR_BACK_Y) / (LOGICAL_H - FLOOR_BACK_Y)) * GRID_ROWS), 0, GRID_ROWS - 1);
+    return { col, row };
+  }
+
+  function getLocalPileOffset(x, y) {
+    const { col, row } = getFloorCellIndices(x, y);
+    return floorPileGrid[row * GRID_COLS + col];
+  }
+
+  function addLocalPileOffset(x, y, addH) {
+    const { col, row } = getFloorCellIndices(x, y);
+    const idx = row * GRID_COLS + col;
+    floorPileGrid[idx] = Math.min(26, floorPileGrid[idx] + addH);
+    if (col > 0) floorPileGrid[idx - 1] = Math.min(26, floorPileGrid[idx - 1] + addH * 0.45);
+    if (col < GRID_COLS - 1) floorPileGrid[idx + 1] = Math.min(26, floorPileGrid[idx + 1] + addH * 0.45);
+  }
+
+  // ============================================================
+  // 五芒星クリスタル多段ベベルメッシュ頂点の事前生成
+  // ============================================================
+  const STAR_BASE_PTS = [];
+  const STAR_BEVEL_PTS = [];
+  for (let i = 0; i < 10; i++) {
+    const ang = -Math.PI / 2 + i * (Math.PI / 5);
+    const rOuter = (i % 2 === 0) ? STAR_RADIUS : STAR_INNER_R;
+    const rBevel = (i % 2 === 0) ? STAR_BEVEL_R : STAR_BEVEL_INNER_R;
+    STAR_BASE_PTS.push({
+      x: Math.cos(ang) * rOuter,
+      y: Math.sin(ang) * rOuter
+    });
+    STAR_BEVEL_PTS.push({
+      x: Math.cos(ang) * rBevel,
+      y: Math.sin(ang) * rBevel
+    });
+  }
+
+  // ============================================================
+  // 画面リサイズ・論理座標変換
+  // ============================================================
+  const view = {
+    vw: window.innerWidth,
+    vh: window.innerHeight,
+    dpr: Math.min(window.devicePixelRatio || 1, 2.5),
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+    minX: 0,
+    maxX: LOGICAL_W,
+    minY: 0,
+    maxY: LOGICAL_H
+  };
+
+  function resizeCanvas() {
+    view.vw = Math.max(1, window.innerWidth);
+    view.vh = Math.max(1, window.innerHeight);
+    view.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+
+    canvas.width = Math.round(view.vw * view.dpr);
+    canvas.height = Math.round(view.vh * view.dpr);
+
+    view.scale = Math.min(view.vw / LOGICAL_W, view.vh / LOGICAL_H);
+    view.offsetX = (view.vw - LOGICAL_W * view.scale) * 0.5;
+    view.offsetY = (view.vh - LOGICAL_H * view.scale) * 0.5;
+
+    view.minX = -view.offsetX / view.scale;
+    view.maxX = (view.vw - view.offsetX) / view.scale;
+    view.minY = -view.offsetY / view.scale;
+    view.maxY = (view.vh - view.offsetY) / view.scale;
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+  window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 80));
+  resizeCanvas();
+
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: (clientX - view.offsetX) / view.scale,
+      y: (clientY - view.offsetY) / view.scale
+    };
+  }
+
+  // ============================================================
+  // 状態管理オブジェクト群（星・天井5灯スポットライト・チリ粒子・破片）
+  // ============================================================
+  const stars = STAR_PALETTES.map((pal, idx) => ({
+    index: idx,
+    palette: pal,
+    state: 'shelf', // 'shelf' | 'dragging' | 'returning' | 'falling' | 'broken'
+    x: pal.initX,
+    slideStartX: pal.initX,
+    targetX: pal.initX,
+    slideTimer: 1,
+    baseY: SHELF_LINE_Y,
+    dragOffset: 0,
+    returnStartOffset: 0,
+    returnTimer: 0,
+    scale: 1.0,
+    // 手前縁ギリギリの危うさを見せる微小初期前傾
+    tiltPitch: 0.045,
+    rollAngle: 0,
+    fallCenterY: 0,
+    fallVx: 0,
+    fallVy: 0,
+    fallGravity: 2850,
+    fallPitchVel: 0,
+    fallRollVel: 0,
+    isFinalFalling: false,
+    crownFollowX: pal.initX,
+    crownFollowY: 0,
+    crownW: STAGE_SPECS[5].crownW,
+    crownH: STAGE_SPECS[5].crownH,
+    crownFromW: STAGE_SPECS[5].crownW,
+    crownFromH: STAGE_SPECS[5].crownH,
+    crownToW: STAGE_SPECS[5].crownW,
+    crownToH: STAGE_SPECS[5].crownH,
+    crownAnimT: 1,
+    crownBurstTimer: 0,
+    tapBounceTimer: 0,
+    tapFlashTimer: 0,
+    edgeDustAcc: 0,
+    floatSeed: idx * 1.18,
+    // 1.5〜2秒おきに表面を斜めに走るシャープな光沢アニメーション用周期 (1.65 ~ 1.88秒)
+    shimmerPeriod: 1.66 + (idx % 3) * 0.11,
+    shimmerOffset: idx * 0.37
+  }));
+
+  // 天井に並ぶ5灯の小さなスポットライト（星が割れるたびに1灯消え、残りが残りの星へ集中する）
+  const ceilingLights = FIXTURE_XS.map((fx, idx) => ({
+    index: idx,
+    x: fx,
+    y: FIXTURE_PIVOT_Y,
+    isOn: true,
+    intensity: 1.0,
+    afterglow: 0.0,
+    aimX: fx,
+    aimY: SHELF_LINE_Y - 18,
+    targetAimX: fx,
+    targetAimY: SHELF_LINE_Y - 18
+  }));
+
+  // スポットライトの光の中にゆっくり舞う極小のチリ粒子 (76粒)
+  const lightDustMotes = [];
+  for (let i = 0; i < 76; i++) {
+    lightDustMotes.push({
+      x: randRange(170, 1030),
+      y: randRange(42, 620),
+      vx: randRange(-5.5, 5.5),
+      vy: randRange(-4.5, 3.8),
+      r: randRange(0.7, 1.65),
+      phase: randRange(0, Math.PI * 2),
+      freq: randRange(0.45, 1.15),
+      swayAmp: randRange(3.5, 10.5)
+    });
+  }
+
+  let crownStageCount = 5;
+  let brokenCount = 0;
+  const absorbedPalettes = [];
+
+  let currentAmbient = STAGE_SPECS[5].ambient;
+  let targetAmbient = STAGE_SPECS[5].ambient;
+  let currentBeamSpread = STAGE_SPECS[5].beamSpread;
+  let currentBeamBoost = STAGE_SPECS[5].beamBoost;
+
+  const shards = [];        // 40個 x 5 = 200個 床横幅いっぱいに飛散・色ごとに重なり蓄積
+  const glitterDust = [];   // 130粒 x 5 = 650粒 床一面に飛散・堆積
+  const colorOrbs = [];     // 1~4個目破砕時の12粒カラーオーブ飛翔
+  const crownDissolve = []; // 最後の大王冠消滅時の110粒の金白色微粒子
+  const resonanceMotes = [];
+  const auraMotes = [];
+
+  let globalTime = 0;
+  let idleTime = 0;
+  let allBroken = false;
+  let afterLossTime = 0;
+
+  const pointer = {
+    active: false,
+    id: null,
+    targetStar: null,
+    startX: 0,
+    startY: 0,
+    downTime: 0
+  };
+
+  let resonanceSpawnAcc = 0;
+  let auraSpawnAcc = 0;
+
+  function getShelfStars() {
+    return stars.filter(s => s.state === 'shelf' || s.state === 'dragging' || s.state === 'returning');
+  }
+
+  function getUnbrokenStars() {
+    return stars.filter(s => s.state !== 'broken');
+  }
+
+  // ============================================================
+  // 破片・ガラス粉・カラーオーブ・王冠消滅塵の生成
+  // ============================================================
+  function spawnSingleGlitter(x, y, vx, vy, palette, maxFallSpeed, targetFloorY, breakOrder, isSplash) {
+    glitterDust.push({
+      breakOrder,
+      x,
+      y,
+      vx,
+      vy,
+      maxVy: maxFallSpeed,
+      targetY: targetFloorY,
+      r: isSplash ? randRange(1.15, 2.55) : randRange(0.95, 2.15),
+      isDiamond: rng() < 0.36,
+      palette,
+      phase: randRange(0, Math.PI * 2),
+      swayAmp: isSplash ? randRange(2, 8) : randRange(10, 28),
+      swayFreq: randRange(1.8, 3.8),
+      isSplash,
+      settled: false
+    });
+  }
+
+  // 手前縁で傾いたとき＆落下開始時にこぼれ落ちる微細ガラス粉
+  function spawnEdgePushGlitter(star, count = 16) {
+    for (let i = 0; i < count; i++) {
+      const targetFloorY = randRange(FLOOR_BACK_Y + 22, LOGICAL_H - 36);
+      spawnSingleGlitter(
+        star.x + randRange(-36, 36),
+        SHELF_FRONT_Y + randRange(2, 22),
+        randRange(-55, 55),
+        randRange(35, 85),
+        star.palette,
+        randRange(95, 150),
+        targetFloorY,
+        brokenCount,
+        false
+      );
+    }
+  }
+
+  // 結晶破片ポリゴン生成（大小さまざまな鋭いクリスタル断面）
+  function createShardPolygon(diam) {
+    const rad = diam * 0.5;
+    const sides = diam >= 30 ? Math.floor(randRange(5, 6.99))
+                : diam >= 18 ? Math.floor(randRange(4, 5.99))
+                : Math.floor(randRange(3, 5.3));
+    const pts = [];
+    const aspectY = randRange(0.58, 0.86);
+    for (let i = 0; i < sides; i++) {
+      const baseAng = (i / sides) * Math.PI * 2;
+      const ang = baseAng + randRange(-0.28, 0.28);
+      const rr = rad * randRange(0.70, 1.12);
+      pts.push({
+        x: Math.cos(ang) * rr,
+        y: Math.sin(ang) * rr * aspectY
+      });
+    }
+    return pts;
+  }
+
+  // 星の激突・破砕処理（落下地点真下を中心に床の横幅いっぱいに飛散し、前の破片の上に色とりどりに重なる）
+  function shatterStar(star, impactY) {
+    star.state = 'broken';
+    const currentBreakOrder = brokenCount;
+    brokenCount++;
+
+    // この星に対応する天井スポットライトを1灯消灯
+    const myLight = ceilingLights[star.index];
+    if (myLight && myLight.isOn) {
+      myLight.isOn = false;
+      myLight.afterglow = 1.0;
+    }
+
+    const remainingShelf = getShelfStars();
+    const stillFallingOthers = stars.filter(s => s !== star && s.state === 'falling');
+    const isFinalStar = (remainingShelf.length === 0 && stillFallingOthers.length === 0);
+
+    if (isFinalStar) {
+      sound.stopAmbientImmediately();
+      // 念のため全ライトを消灯
+      ceilingLights.forEach(lt => {
+        if (lt.isOn) {
+          lt.isOn = false;
+          lt.afterglow = 0.85;
+        }
+      });
+    }
+    sound.playShatter(star.palette.noteFreq, isFinalStar);
+
+    // 床の横幅範囲（表示画面幅が広い場合も端まで飛び散るように動的拡張）
+    const floorLeftEdge = Math.min(34, view.minX + 26);
+    const floorRightEdge = Math.max(LOGICAL_W - 34, view.maxX - 26);
+    const impactX = clamp(star.x, 120, LOGICAL_W - 120);
+
+    // 40個の大小クリスタル破片を生成（落下真下を中心に、床の左端から右端まで横幅いっぱいに飛散）
+    const shardSpecs = [];
+    // 大塊 7個：落下した真下を中心に重厚に散らばる
+    for (let i = 0; i < 7; i++) {
+      shardSpecs.push({
+        diam: randRange(33, 47),
+        thick: randRange(9.5, 13.5),
+        tier: 'large'
+      });
+    }
+    // 中結晶片 15個：中〜広範囲へ弾け飛ぶ
+    for (let i = 0; i < 15; i++) {
+      shardSpecs.push({
+        diam: randRange(19, 31),
+        thick: randRange(5.8, 9.2),
+        tier: 'medium'
+      });
+    }
+    // 小結晶チップ 18個：床の横幅いっぱい（左右両端まで）カシャーンと鋭く飛び散る
+    for (let i = 0; i < 18; i++) {
+      shardSpecs.push({
+        diam: randRange(10.5, 18),
+        thick: randRange(3.4, 5.6),
+        tier: 'small'
+      });
+    }
+
+    shardSpecs.forEach((sp, idx) => {
+      let destX;
+      let targetGroundY;
+      if (sp.tier === 'large') {
+        destX = impactX + randRange(-155, 155);
+        targetGroundY = clamp(impactY + randRange(-38, 46), FLOOR_BACK_Y + 28, LOGICAL_H - 36);
+      } else if (sp.tier === 'medium') {
+        const u = ((idx % 15) / 14) * 2 - 1;
+        const spreadSpan = randRange(210, 490);
+        destX = impactX + u * spreadSpan + randRange(-65, 65);
+        targetGroundY = randRange(FLOOR_BACK_Y + 20, LOGICAL_H - 26);
+      } else {
+        // 床の横幅全域（左端〜右端）へ満遍なく到達させる
+        const slotU = (idx - 22) / 17; // 0.0 ~ 1.0
+        const fullSpanX = lerp(floorLeftEdge + 15, floorRightEdge - 15, clamp(slotU, 0, 1)) + randRange(-48, 48);
+        // 半数は床全域スロット、半数は落下点からの広角放射で自然な密度勾配を作る
+        destX = (idx % 2 === 0)
+          ? fullSpanX
+          : impactX + (rng() < 0.5 ? -1 : 1) * randRange(180, 660);
+        targetGroundY = randRange(FLOOR_BACK_Y + 14, LOGICAL_H - 18);
+      }
+      destX = clamp(destX, floorLeftEdge, floorRightEdge);
+
+      const flightDur = sp.tier === 'large' ? randRange(0.32, 0.46)
+                      : sp.tier === 'medium' ? randRange(0.38, 0.56)
+                      : randRange(0.42, 0.65);
+      const vx = (destX - impactX) / (flightDur * 1.22);
+      const vy = -randRange(115, 290) * (sp.tier === 'large' ? 0.78 : 1.0);
+
+      shards.push({
+        breakOrder: currentBreakOrder,
+        x: impactX + randRange(-18, 18),
+        y: impactY - randRange(6, 26),
+        vx,
+        vy,
+        floorLeftEdge,
+        floorRightEdge,
+        targetGroundY,
+        diam: sp.diam,
+        thick: sp.thick,
+        effR: sp.diam * 0.32,
+        rot: randRange(-Math.PI, Math.PI),
+        vRot: randRange(-7.5, 7.5),
+        pts: createShardPolygon(sp.diam),
+        palette: star.palette,
+        bounces: 0,
+        age: 0,
+        settled: false,
+        glintSeed: randRange(0, 100),
+        jiggleTimer: 0,
+        jiggleAmpX: 0,
+        jiggleAmpY: 0
+      });
+    });
+
+    // 細かいガラス粉 114粒（押し出し時と合わせて約130粒／5個で650粒）を床の横幅いっぱいに飛散
+    for (let i = 0; i < 114; i++) {
+      const isSplash = i < 64;
+      let vx, vy, maxFall, targetFloorY;
+      if (isSplash) {
+        // 激突の勢いで床の横幅いっぱいへ放射状に弾け飛ぶガラス粉
+        const targetX = (i % 3 === 0)
+          ? randRange(floorLeftEdge, floorRightEdge)
+          : clamp(impactX + randRange(-580, 580), floorLeftEdge, floorRightEdge);
+        vx = (targetX - impactX) * randRange(1.4, 2.3);
+        vy = -randRange(35, 165);
+        maxFall = randRange(160, 260);
+        targetFloorY = randRange(FLOOR_BACK_Y + 12, LOGICAL_H - 14);
+      } else {
+        // ふわっと舞い上がってから床全域へ降り積もるキラキラガラスダスト
+        const ang = randRange(-Math.PI, 0);
+        const spd = randRange(35, 290);
+        vx = Math.cos(ang) * spd * 1.45;
+        vy = Math.sin(ang) * spd * 0.65 - randRange(20, 75);
+        maxFall = randRange(82, 148);
+        targetFloorY = randRange(FLOOR_BACK_Y + 15, LOGICAL_H - 18);
+      }
+      spawnSingleGlitter(
+        impactX + randRange(-24, 24),
+        impactY - randRange(6, 36),
+        vx,
+        vy,
+        star.palette,
+        maxFall,
+        targetFloorY,
+        currentBreakOrder,
+        isSplash
+      );
+    }
+
+    // 1〜4個目：12粒のカラーオーブ放出 → 残っている星たちの王冠へ0.6秒で飛翔・吸収
+    if (!isFinalStar && remainingShelf.length > 0) {
+      // 点灯している残りのスポットライトも残りの星へ集中し始める
+      updateLightTargets();
+
+      const batchState = {
+        palette: star.palette,
+        total: 12,
+        arrived: 0,
+        resolved: false
+      };
+
+      for (let i = 0; i < 12; i++) {
+        const targetStar = remainingShelf[i % remainingShelf.length];
+        const sx = impactX + randRange(-22, 22);
+        const sy = impactY - randRange(12, 30);
+        const sideSign = (i % 2 === 0 ? 1 : -1);
+        const ctrlX = lerp(sx, targetStar.x, 0.45) + sideSign * randRange(46, 135);
+        const ctrlY = Math.min(sy, SHELF_BACK_Y) - randRange(45, 135);
+
+        colorOrbs.push({
+          batch: batchState,
+          palette: star.palette,
+          startX: sx,
+          startY: sy,
+          ctrlX,
+          ctrlY,
+          x: sx,
+          y: sy,
+          r: randRange(3.4, 4.8),
+          t: 0,
+          duration: 0.58,
+          targetStar,
+          trail: []
+        });
+      }
+    } else {
+      triggerFinalLoss(star);
+    }
+  }
+
+  // 点灯中の天井スポットライトの照射ターゲットを残りの星へ集中させる
+  function updateLightTargets() {
+    const aliveStars = getUnbrokenStars();
+    if (aliveStars.length === 0) return;
+
+    for (const lt of ceilingLights) {
+      if (!lt.isOn) continue;
+      const ownStar = stars[lt.index];
+      if (ownStar && ownStar.state !== 'broken') {
+        lt.targetAimX = ownStar.x;
+        lt.targetAimY = (ownStar.state === 'falling')
+          ? Math.min(FLOOR_BACK_Y - 30, ownStar.fallCenterY)
+          : ownStar.baseY - 22;
+      } else {
+        const nearest = aliveStars[0];
+        lt.targetAimX = nearest.x;
+        lt.targetAimY = nearest.baseY - 22;
+      }
+    }
+  }
+
+  // カラーオーブ吸収完了：残った星たちが中央へ寄り、王冠がはっきり分かる大きさで次の段階へ拡大
+  function onOrbBatchAbsorbed(palette) {
+    if (allBroken) return;
+
+    if (!absorbedPalettes.includes(palette) && absorbedPalettes.length < 4) {
+      absorbedPalettes.push(palette);
+    }
+
+    const aliveOnShelf = getShelfStars();
+    if (aliveOnShelf.length === 0) {
+      const fallingStars = stars.filter(s => s.state === 'falling');
+      if (fallingStars.length > 0) {
+        crownStageCount = 1;
+        const spec1 = STAGE_SPECS[1];
+        fallingStars.forEach(fs => {
+          fs.crownW = spec1.crownW;
+          fs.crownH = spec1.crownH;
+          fs.crownFromW = spec1.crownW;
+          fs.crownFromH = spec1.crownH;
+          fs.crownToW = spec1.crownW;
+          fs.crownToH = spec1.crownH;
+          fs.crownAnimT = 1;
+        });
+      }
+      return;
+    }
+
+    const n = aliveOnShelf.length;
+    crownStageCount = n;
+    const spec = STAGE_SPECS[n];
+
+    aliveOnShelf.sort((a, b) => a.index - b.index);
+    aliveOnShelf.forEach((st, idx) => {
+      st.slideStartX = st.x;
+      st.targetX = SHELF_CENTER_X + (idx - (n - 1) / 2) * spec.pitch;
+      st.slideTimer = 0;
+
+      st.crownFromW = Math.max(24, st.crownW);
+      st.crownFromH = Math.max(16, st.crownH);
+      st.crownToW = spec.crownW;
+      st.crownToH = spec.crownH;
+      st.crownAnimT = 0;
+      st.crownBurstTimer = 0.55;
+    });
+
+    targetAmbient = spec.ambient;
+    sound.playCrownUpgradeChime(n);
+  }
+
+  // 最後の1個が割れた瞬間：特大の大王冠と後光が音もなく金白色の微粒子へほどけてふっと消える
+  function triggerFinalLoss(lastStar) {
+    if (allBroken) return;
+    allBroken = true;
+    afterLossTime = 0;
+    crownStageCount = 0;
+
+    colorOrbs.length = 0;
+    resonanceMotes.length = 0;
+    auraMotes.length = 0;
+
+    targetAmbient = STAGE_SPECS[0].ambient;
+
+    const cx = lastStar.crownFollowX;
+    const crownBaseY = lastStar.crownFollowY;
+    const cw = STAGE_SPECS[1].crownW; // 154
+    const ch = STAGE_SPECS[1].crownH; // 106
+
+    for (let i = 0; i < 110; i++) {
+      let px, py;
+      const band = i / 110;
+      if (band < 0.34) {
+        const u = ((i % 36) / 35) * 2 - 1;
+        px = cx + u * (cw * 0.46) + randRange(-5, 5);
+        py = crownBaseY - randRange(2, ch * 0.34);
+      } else if (band < 0.76) {
+        const spireIdx = i % 7;
+        const spireU = (spireIdx / 6) * 2 - 1;
+        const hFrac = randRange(0.24, 1.0);
+        const spireTopH = ch * (1 - Math.abs(spireU) * 0.22);
+        px = cx + spireU * (cw * 0.48) * (0.72 + 0.28 * hFrac) + randRange(-5, 5);
+        py = crownBaseY - hFrac * spireTopH;
+      } else {
+        const ang = (i / 26) * Math.PI * 2;
+        const rx = cw * 0.62;
+        const ry = ch * 0.56;
+        px = cx + Math.cos(ang) * rx + randRange(-6, 6);
+        py = (crownBaseY - ch * 0.50) + Math.sin(ang) * ry + randRange(-6, 6);
+      }
+
+      crownDissolve.push({
+        x: px,
+        y: py,
+        vx: (px - cx) * randRange(0.08, 0.25) + randRange(-11, 11),
+        vy: randRange(-24, 6),
+        r: randRange(0.7, 1.7),
+        age: 0,
+        duration: 0.85,
+        tint: rng() < 0.58 ? [255, 249, 224] : [246, 234, 192]
+      });
+    }
+  }
+
+  // ============================================================
+  // タッチ・ポインタ操作処理
+  // ============================================================
+  function findHitShelfStar(lx, ly) {
+    const shelfStars = getShelfStars();
+    let best = null;
+    let bestDist = Infinity;
+    for (const st of shelfStars) {
+      const cy = st.baseY - STAR_FOOT_OFFSET * st.scale;
+      const dist = Math.hypot(lx - st.x, ly - cy);
+      const hitR = 58 * st.scale;
+      if (dist <= hitR && dist < bestDist) {
+        best = st;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  function handleShardOrShelfTap(lx, ly) {
+    // 床一面に広がった破片のタップ判定
+    if (shards.length > 0 && ly >= FLOOR_BACK_Y - 50) {
+      let touchedCount = 0;
+      for (const sh of shards) {
+        if (!sh.settled) continue;
+        const d = Math.hypot(lx - sh.x, ly - sh.y);
+        if (d <= 95) {
+          sh.jiggleTimer = 0.22;
+          const strength = randRange(2.2, 4.4) * (1 - d / 120);
+          const ang = randRange(0, Math.PI * 2);
+          sh.jiggleAmpX = Math.cos(ang) * Math.max(2.0, strength);
+          sh.jiggleAmpY = Math.sin(ang) * Math.max(1.6, strength * 0.75);
+          touchedCount++;
+        }
+      }
+      if (touchedCount > 0) {
+        sound.playDryShardClink();
+        return;
+      }
+    }
+
+    // 空っぽの棚へのタップ判定
+    if (getShelfStars().length === 0 && allBroken) {
+      if (lx >= SHELF_FRONT_X1 - 10 && lx <= SHELF_FRONT_X2 + 10 &&
+          ly >= SHELF_BACK_Y - 12 && ly <= SHELF_FRONT_Y + SHELF_THICK + 12) {
+        sound.playDryShelfKnock();
+      }
+    }
+  }
+
+  function onPointerDown(e) {
+    if (e.cancelable) e.preventDefault();
+    sound.init();
+
+    if (pointer.active) return;
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+    pointer.active = true;
+    pointer.id = e.pointerId;
+    pointer.startX = pt.x;
+    pointer.startY = pt.y;
+    pointer.downTime = performance.now();
+
+    if (!allBroken) {
+      idleTime = 0;
+    }
+
+    const hitStar = findHitShelfStar(pt.x, pt.y);
+    if (hitStar) {
+      pointer.targetStar = hitStar;
+      hitStar.state = 'dragging';
+      hitStar.returnTimer = 0;
+      pointer.startY = pt.y - hitStar.dragOffset;
+    } else {
+      pointer.targetStar = null;
+      handleShardOrShelfTap(pt.x, pt.y);
+    }
+  }
+
+  function onPointerMove(e) {
+    if (e.cancelable) e.preventDefault();
+    if (!pointer.active || e.pointerId !== pointer.id) return;
+
+    if (!allBroken) {
+      idleTime = 0;
+    }
+
+    const st = pointer.targetStar;
+    if (!st || st.state !== 'dragging') return;
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+    const prevOffset = st.dragOffset;
+    const rawOffset = clamp(pt.y - pointer.startY, 0, DROP_THRESHOLD + 2);
+    st.dragOffset = rawOffset;
+    st.baseY = SHELF_LINE_Y + rawOffset;
+
+    const deltaOffset = Math.abs(rawOffset - prevOffset);
+
+    // 手前の縁ギリギリなので、ひと押し（DROP_THRESHOLD = 30px）でコロンと縁を越えて落下開始
+    if (rawOffset >= DROP_THRESHOLD) {
+      sound.setFriction(0, 0);
+      pointer.targetStar = null;
+      startStarGravityFall(st);
+      return;
+    }
+
+    const slideFrac = clamp(rawOffset / DROP_THRESHOLD, 0, 1);
+    st.scale = 1.0 + 0.11 * slideFrac;
+
+    // ほんの少し引いた時点(EDGE_TIP_START = 6px)で棚の手前エッジを支点に危うく前へ傾く
+    if (rawOffset >= EDGE_TIP_START) {
+      const edgeFrac = clamp((rawOffset - EDGE_TIP_START) / (DROP_THRESHOLD - EDGE_TIP_START), 0, 1);
+      st.tiltPitch = 0.045 + edgeFrac * (26 * Math.PI / 180);
+      st.edgeDustAcc += deltaOffset;
+      if (st.edgeDustAcc > 9) {
+        st.edgeDustAcc = 0;
+        spawnEdgePushGlitter(st, 2);
+      }
+    } else {
+      st.tiltPitch = 0.045;
+    }
+
+    const speedNorm = clamp(deltaOffset / 3.8, 0, 1);
+    const overhangNorm = rawOffset >= EDGE_TIP_START
+      ? (rawOffset - EDGE_TIP_START) / (DROP_THRESHOLD - EDGE_TIP_START)
+      : 0;
+    sound.setFriction(speedNorm, overhangNorm);
+  }
+
+  function releasePointer(e) {
+    if (!pointer.active) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== pointer.id) return;
+    sound.setFriction(0, 0);
+
+    const st = pointer.targetStar;
+    if (st && st.state === 'dragging') {
+      const elapsed = performance.now() - pointer.downTime;
+      if (st.dragOffset < 6 && elapsed < 340) {
+        st.state = 'shelf';
+        st.dragOffset = 0;
+        st.baseY = SHELF_LINE_Y;
+        st.scale = 1.0;
+        st.tiltPitch = 0.045;
+        st.rollAngle = 0;
+        st.tapBounceTimer = 0.36;
+        st.tapFlashTimer = 0.34;
+        sound.playStarTap(st.palette.noteFreq);
+      } else {
+        st.state = 'returning';
+        st.returnStartOffset = st.dragOffset;
+        st.returnTimer = 0;
+      }
+    }
+
+    pointer.active = false;
+    pointer.id = null;
+    pointer.targetStar = null;
+  }
+
+  function startStarGravityFall(st) {
+    st.state = 'falling';
+    st.dragOffset = DROP_THRESHOLD;
+    st.baseY = SHELF_LINE_Y + DROP_THRESHOLD;
+    st.fallCenterY = st.baseY - STAR_FOOT_OFFSET * st.scale;
+
+    const remainingShelf = getShelfStars();
+    const otherFalling = stars.filter(s => s !== st && s.state === 'falling');
+    st.isFinalFalling = (remainingShelf.length === 0 && otherFalling.length === 0);
+
+    // 押し落とした星の真下へまっすぐ重力落下する（中央へ強制収束させない）
+    st.fallVx = randRange(-14, 14);
+    st.fallGravity = 2850;
+    st.fallVy = 95;
+
+    st.fallPitchVel = 2.05;
+    st.fallRollVel = (rng() < 0.5 ? -1 : 1) * randRange(0.45, 0.95);
+
+    const topTipY = st.fallCenterY - STAR_RADIUS * st.scale;
+    st.crownFollowX = st.x;
+    st.crownFollowY = topTipY - 8;
+
+    spawnEdgePushGlitter(st, 16);
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+  window.addEventListener('pointermove', onPointerMove, { passive: false });
+  window.addEventListener('pointerup', releasePointer, { passive: false });
+  window.addEventListener('pointercancel', releasePointer, { passive: false });
+  window.addEventListener('blur', () => releasePointer());
+
+  ['touchstart', 'touchmove', 'gesturestart', 'gesturechange', 'contextmenu'].forEach(ev => {
+    window.addEventListener(ev, e => {
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+  });
+
+  // ============================================================
+  // 時間・物理・照明アニメーション更新ループ
+  // ============================================================
+  function update(dt) {
+    // BGMループクロスフェードおよびダッキングの常時更新
+    bgm.update(dt);
+
+    const isPhase6 = allBroken && afterLossTime >= 5.0;
+
+    if (!isPhase6) {
+      globalTime += dt;
+    }
+
+    const activeSpec = STAGE_SPECS[clamp(crownStageCount, 0, 5)];
+    if (!allBroken) {
+      currentAmbient = lerp(currentAmbient, targetAmbient, 1 - Math.exp(-dt * 6.5));
+      currentBeamSpread = lerp(currentBeamSpread, activeSpec.beamSpread, 1 - Math.exp(-dt * 7.5));
+      currentBeamBoost = lerp(currentBeamBoost, activeSpec.beamBoost, 1 - Math.exp(-dt * 7.5));
+      if (!pointer.active) {
+        idleTime += dt;
+      }
+    } else {
+      afterLossTime += dt;
+      currentBeamBoost = lerp(currentBeamBoost, 0, 1 - Math.exp(-dt * 12));
+    }
+
+    const shelfStars = getShelfStars();
+    const idleP2 = !allBroken ? clamp((idleTime - 3.0) / 1.4, 0, 1) : 0;
+    const idleP3 = !allBroken ? clamp((idleTime - 8.0) / 1.5, 0, 1) : 0;
+
+    if (!allBroken) {
+      sound.updateAmbient(dt, shelfStars.length, idleP2 * 0.5 + idleP3 * 0.8);
+    }
+
+    // 星と王冠の状態更新
+    for (const st of stars) {
+      if (st.tapBounceTimer > 0) {
+        st.tapBounceTimer = Math.max(0, st.tapBounceTimer - dt);
+      }
+      if (st.tapFlashTimer > 0) {
+        st.tapFlashTimer = Math.max(0, st.tapFlashTimer - dt);
+      }
+      if (st.crownBurstTimer > 0) {
+        st.crownBurstTimer = Math.max(0, st.crownBurstTimer - dt);
+      }
+
+      // 王冠の段階拡大アニメーション（はっきり分かる弾む拡大）
+      if (st.crownAnimT < 1) {
+        st.crownAnimT = Math.min(1, st.crownAnimT + dt / 0.44);
+        const k = easeOutBackSafe(st.crownAnimT);
+        st.crownW = Math.max(20, lerp(st.crownFromW, st.crownToW, k));
+        st.crownH = Math.max(14, lerp(st.crownFromH, st.crownToH, k));
+      }
+
+      if (st.state === 'shelf' || st.state === 'returning' || st.state === 'dragging') {
+        if (st.slideTimer < 1) {
+          st.slideTimer = Math.min(1, st.slideTimer + dt / 0.42);
+          st.x = lerp(st.slideStartX, st.targetX, easeInOutCubic(st.slideTimer));
+        }
+      }
+
+      if (st.state === 'returning') {
+        st.returnTimer = Math.min(1, st.returnTimer + dt / 0.22);
+        const k = 1 - easeOutCubic(st.returnTimer);
+        st.dragOffset = st.returnStartOffset * k;
+        st.baseY = SHELF_LINE_Y + st.dragOffset;
+        st.scale = 1.0 + 0.11 * clamp(st.dragOffset / DROP_THRESHOLD, 0, 1);
+        st.tiltPitch = 0.045 + (st.dragOffset >= EDGE_TIP_START
+          ? ((st.dragOffset - EDGE_TIP_START) / (DROP_THRESHOLD - EDGE_TIP_START)) * (26 * Math.PI / 180)
+          : 0);
+        st.rollAngle *= k;
+        if (st.returnTimer >= 1) {
+          st.state = 'shelf';
+          st.dragOffset = 0;
+          st.baseY = SHELF_LINE_Y;
+          st.scale = 1.0;
+          st.tiltPitch = 0.045;
+          st.rollAngle = 0;
+        }
+      } else if (st.state === 'dragging') {
+        if (st.dragOffset >= EDGE_TIP_START) {
+          const edgeRatio = clamp((st.dragOffset - EDGE_TIP_START) / (DROP_THRESHOLD - EDGE_TIP_START), 0, 1);
+          st.rollAngle = Math.sin(globalTime * 56) * 0.046 * edgeRatio;
+        } else {
+          st.rollAngle = 0;
+        }
+      } else if (st.state === 'falling') {
+        st.x += st.fallVx * dt;
+        st.fallVy += st.fallGravity * dt;
+        st.fallCenterY += st.fallVy * dt;
+        st.tiltPitch += st.fallPitchVel * dt;
+        st.rollAngle += st.fallRollVel * dt;
+
+        if (st.isFinalFalling) {
+          st.crownFollowX = lerp(st.crownFollowX, st.x, 1 - Math.exp(-dt * 6));
+          const hoverMaxY = Math.min(472, FLOOR_CENTER_Y - 140);
+          const desiredY = Math.min(hoverMaxY, st.fallCenterY - STAR_RADIUS * 0.95);
+          st.crownFollowY = lerp(st.crownFollowY, desiredY, 1 - Math.exp(-dt * 7));
+        } else {
+          st.crownFollowX = st.x;
+          st.crownFollowY = st.fallCenterY - STAR_RADIUS * st.scale - 8;
+        }
+
+        const localPile = getLocalPileOffset(st.x, FLOOR_CENTER_Y);
+        const hitCenterY = FLOOR_CENTER_Y - localPile - 22;
+        if (st.fallCenterY >= hitCenterY) {
+          st.fallCenterY = hitCenterY;
+          shatterStar(st, FLOOR_CENTER_Y - localPile);
+        }
+      }
+    }
+
+    // 天井の5灯スポットライトの照射向き・消灯減衰更新
+    updateLightTargets();
+    for (const lt of ceilingLights) {
+      const targetInt = (lt.isOn && !allBroken) ? 1.0 : 0.0;
+      const fadeSpeed = lt.isOn ? 7.5 : (allBroken ? 13.0 : 8.5);
+      lt.intensity = lerp(lt.intensity, targetInt, 1 - Math.exp(-dt * fadeSpeed));
+      if (lt.intensity < 0.003 && !lt.isOn) lt.intensity = 0;
+      if (lt.afterglow > 0) {
+        lt.afterglow = Math.max(0, lt.afterglow - dt * 1.15);
+      }
+      lt.aimX = lerp(lt.aimX, lt.targetAimX, 1 - Math.exp(-dt * 9.5));
+      lt.aimY = lerp(lt.aimY, lt.targetAimY, 1 - Math.exp(-dt * 9.5));
+    }
+
+    // 光束の中にゆっくり舞う極小のチリ粒子の更新
+    if (!isPhase6) {
+      for (const dm of lightDustMotes) {
+        const swayX = Math.sin(globalTime * dm.freq + dm.phase) * dm.swayAmp;
+        const swayY = Math.cos(globalTime * dm.freq * 0.8 + dm.phase) * (dm.swayAmp * 0.45);
+        dm.x += (dm.vx + swayX) * dt;
+        dm.y += (dm.vy + swayY) * dt;
+
+        if (dm.x < 150) dm.x = 1050;
+        else if (dm.x > 1050) dm.x = 150;
+        if (dm.y < 38) dm.y = 625;
+        else if (dm.y > 625) dm.y = 38;
+      }
+    }
+
+    // 結晶破片の落下・床横幅いっぱいへの飛散・前の破片の上への重なり更新
+    for (const sh of shards) {
+      if (sh.jiggleTimer > 0) {
+        sh.jiggleTimer = Math.max(0, sh.jiggleTimer - dt);
+      }
+      if (sh.settled) continue;
+
+      sh.age += dt;
+      sh.vy += 1560 * dt;
+      sh.x += sh.vx * dt;
+      sh.y += sh.vy * dt;
+      sh.rot += sh.vRot * dt;
+
+      if (sh.x < sh.floorLeftEdge) {
+        sh.x = sh.floorLeftEdge;
+        sh.vx = Math.abs(sh.vx) * 0.55;
+      } else if (sh.x > sh.floorRightEdge) {
+        sh.x = sh.floorRightEdge;
+        sh.vx = -Math.abs(sh.vx) * 0.55;
+      }
+
+      const pileH = getLocalPileOffset(sh.x, sh.targetGroundY);
+      const groundY = sh.targetGroundY - pileH * 0.65 - sh.thick * 0.40;
+      if (sh.y >= groundY) {
+        sh.y = groundY;
+        sh.vx *= 0.56;
+        sh.vy = -Math.abs(sh.vy) * 0.28;
+        sh.vRot *= 0.45;
+        sh.bounces++;
+
+        if ((sh.bounces >= 2 && Math.abs(sh.vy) < 55) || sh.age >= 0.85) {
+          sh.settled = true;
+          sh.vx = 0;
+          sh.vy = 0;
+          sh.vRot = 0;
+          addLocalPileOffset(sh.x, sh.targetGroundY, clamp(sh.thick * 0.34, 1.4, 4.6));
+          const finalPileH = getLocalPileOffset(sh.x, sh.targetGroundY);
+          sh.y = sh.targetGroundY - finalPileH * 0.55 - sh.thick * 0.35;
+        }
+      }
+    }
+
+    // 細かいガラス粉の床全体への飛散・堆積更新
+    const floorLeftMax = Math.min(24, view.minX + 18);
+    const floorRightMax = Math.max(LOGICAL_W - 24, view.maxX - 18);
+    for (const gd of glitterDust) {
+      if (gd.settled) continue;
+
+      const grav = gd.isSplash ? 620 : (allBroken && afterLossTime > 2.6 ? 220 : 135);
+      gd.vy = Math.min(gd.maxVy, gd.vy + grav * dt);
+      gd.vx *= Math.exp(-dt * (gd.isSplash ? 2.1 : 2.6));
+      const sway = Math.sin(globalTime * gd.swayFreq + gd.phase) * gd.swayAmp;
+      gd.x += (gd.vx + sway) * dt;
+      gd.y += gd.vy * dt;
+
+      gd.x = clamp(gd.x, floorLeftMax, floorRightMax);
+      const localH = getLocalPileOffset(gd.x, gd.targetY);
+      const surfY = gd.targetY - localH * 0.50;
+      if (gd.y >= surfY || (allBroken && afterLossTime >= 4.85)) {
+        gd.y = surfY;
+        gd.settled = true;
+      }
+    }
+
+    // カラーオーブのベジェ飛翔更新
+    for (let i = colorOrbs.length - 1; i >= 0; i--) {
+      const orb = colorOrbs[i];
+      if (allBroken) {
+        colorOrbs.splice(i, 1);
+        continue;
+      }
+
+      const aliveShelf = getShelfStars();
+      const fallingStars = stars.filter(s => s.state === 'falling');
+      if (aliveShelf.length === 0 && fallingStars.length === 0) {
+        colorOrbs.splice(i, 1);
+        continue;
+      }
+
+      if (orb.targetStar.state === 'falling' || orb.targetStar.state === 'broken') {
+        if (aliveShelf.length > 0) {
+          orb.targetStar = aliveShelf[i % aliveShelf.length];
+        } else if (fallingStars.length > 0) {
+          orb.targetStar = fallingStars[0];
+        }
+      }
+
+      orb.t = Math.min(1, orb.t + dt / orb.duration);
+      const u = easeInOutCubic(orb.t);
+
+      const tStar = orb.targetStar;
+      const destX = tStar.state === 'falling' ? tStar.crownFollowX : tStar.x;
+      const starTopY = tStar.state === 'falling'
+        ? tStar.crownFollowY + 8
+        : tStar.baseY - (STAR_FOOT_OFFSET + STAR_RADIUS) * tStar.scale;
+      const destY = starTopY - 8 - tStar.crownH * 0.46;
+
+      const omt = 1 - u;
+      orb.x = omt * omt * orb.startX + 2 * omt * u * orb.ctrlX + u * u * destX;
+      orb.y = omt * omt * orb.startY + 2 * omt * u * orb.ctrlY + u * u * destY;
+
+      orb.trail.push({ x: orb.x, y: orb.y });
+      if (orb.trail.length > 7) orb.trail.shift();
+
+      if (orb.t >= 1) {
+        orb.batch.arrived++;
+        if (!orb.batch.resolved && orb.batch.arrived >= orb.batch.total) {
+          orb.batch.resolved = true;
+          onOrbBatchAbsorbed(orb.batch.palette);
+        }
+        colorOrbs.splice(i, 1);
+      }
+    }
+
+    // 王冠消滅時の金白色微粒子更新
+    for (let i = crownDissolve.length - 1; i >= 0; i--) {
+      const p = crownDissolve[i];
+      p.age += dt;
+      if (p.age >= p.duration) {
+        crownDissolve.splice(i, 1);
+        continue;
+      }
+      p.vx *= Math.exp(-dt * 2.2);
+      p.vy -= 8 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+
+    // 放置時：残っている星と王冠の共鳴光粒
+    if (!allBroken && idleP2 > 0.02 && shelfStars.length > 0) {
+      const rate = shelfStars.length === 1 ? 26 * idleP2 : 12 * idleP2;
+      resonanceSpawnAcc += dt * rate;
+      while (resonanceSpawnAcc >= 1) {
+        resonanceSpawnAcc -= 1;
+        if (shelfStars.length >= 2) {
+          const idxA = Math.floor(rng() * (shelfStars.length - 1));
+          const stA = shelfStars[idxA];
+          const stB = shelfStars[idxA + 1];
+          const forward = rng() < 0.5;
+          resonanceMotes.push({
+            mode: 'pair',
+            from: forward ? stA : stB,
+            to: forward ? stB : stA,
+            t: 0,
+            dur: randRange(0.45, 0.78),
+            arcH: randRange(-18, 18),
+            r: randRange(1.5, 2.7),
+            rgb: forward ? stA.palette.rgb : stB.palette.rgb
+          });
+        } else if (shelfStars.length === 1) {
+          const st = shelfStars[0];
+          const upward = rng() < 0.5;
+          resonanceMotes.push({
+            mode: 'crown',
+            star: st,
+            upward,
+            t: 0,
+            dur: randRange(0.20, 0.36),
+            offsetX: randRange(-32, 32),
+            arcX: randRange(-22, 22),
+            r: randRange(1.8, 3.1),
+            rgb: upward ? st.palette.rgb : [255, 232, 148]
+          });
+        }
+      }
+    }
+
+    for (let i = resonanceMotes.length - 1; i >= 0; i--) {
+      const m = resonanceMotes[i];
+      m.t += dt / m.dur;
+      if (m.t >= 1 || allBroken) {
+        resonanceMotes.splice(i, 1);
+      }
+    }
+
+    // 放置時：王冠から立ち昇る金色オーラ粉
+    if (!allBroken && idleP3 > 0.02 && shelfStars.length > 0) {
+      auraSpawnAcc += dt * (10 + (6 - shelfStars.length) * 4) * idleP3;
+      while (auraSpawnAcc >= 1) {
+        auraSpawnAcc -= 1;
+        const st = shelfStars[Math.floor(rng() * shelfStars.length)];
+        const starTopY = st.baseY - (STAR_FOOT_OFFSET + STAR_RADIUS) * st.scale;
+        const crownCenterY = starTopY - 8 - st.crownH * 0.5;
+        auraMotes.push({
+          x: st.x + randRange(-st.crownW * 0.48, st.crownW * 0.48),
+          y: crownCenterY + randRange(-st.crownH * 0.3, st.crownH * 0.35),
+          vx: randRange(-10, 10),
+          vy: -randRange(22, 52),
+          r: randRange(1.2, 2.5),
+          age: 0,
+          life: randRange(0.85, 1.55)
+        });
+      }
+    }
+
+    for (let i = auraMotes.length - 1; i >= 0; i--) {
+      const a = auraMotes[i];
+      a.age += dt;
+      if (a.age >= a.life || allBroken) {
+        auraMotes.splice(i, 1);
+        continue;
+      }
+      a.x += a.vx * dt;
+      a.y += a.vy * dt;
+    }
+  }
+
+  // ============================================================
+  // 描画処理群
+  // ============================================================
+
+  // 1. 部屋空間・床面の描画
+  function drawRoomBackdrop() {
+    const everydayT = allBroken ? easeInOutCubic(clamp((afterLossTime - 1.5) / 3.5, 0, 1)) : 0;
+    const goldenAfterglow = allBroken ? (1 - easeOutCubic(clamp(afterLossTime / 3.8, 0, 1))) : 1;
+    const idleP2 = !allBroken ? clamp((idleTime - 3.0) / 1.4, 0, 1) : 0;
+    const amb = currentAmbient * (1 - 0.15 * idleP2);
+
+    const darkWallTop = [Math.round(12 + 22 * amb), Math.round(14 + 24 * amb), Math.round(22 + 34 * amb)];
+    const darkWallMid = [Math.round(20 + 32 * amb), Math.round(22 + 33 * amb), Math.round(33 + 42 * amb)];
+    const dayWallTop  = [214, 217, 224];
+    const dayWallMid  = [203, 207, 215];
+
+    const wallGrad = safeLinearGrad(0, view.minY, 0, FLOOR_BACK_Y);
+    wallGrad.addColorStop(0, mixRgbStr(darkWallTop, dayWallTop, everydayT));
+    wallGrad.addColorStop(1, mixRgbStr(darkWallMid, dayWallMid, everydayT));
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(view.minX, view.minY, view.maxX - view.minX, FLOOR_BACK_Y - view.minY);
+
+    const darkFloorBack  = [Math.round(18 + 26 * amb), Math.round(20 + 27 * amb), Math.round(30 + 36 * amb)];
+    const darkFloorFront = [Math.round(26 + 36 * amb), Math.round(28 + 37 * amb), Math.round(41 + 45 * amb)];
+    const dayFloorBack   = [184, 188, 196];
+    const dayFloorFront  = [198, 202, 210];
+
+    const floorGrad = safeLinearGrad(0, FLOOR_BACK_Y, 0, Math.max(LOGICAL_H, view.maxY));
+    floorGrad.addColorStop(0, mixRgbStr(darkFloorBack, dayFloorBack, everydayT));
+    floorGrad.addColorStop(0.48, mixRgbStr(darkFloorFront, dayFloorFront, everydayT));
+    floorGrad.addColorStop(1, mixRgbStr(darkFloorBack, [188, 192, 200], everydayT));
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(view.minX, FLOOR_BACK_Y, view.maxX - view.minX, view.maxY - FLOOR_BACK_Y);
+
+    ctx.strokeStyle = mixRgbStr([54, 58, 74], [164, 168, 178], everydayT, 0.72);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(view.minX, FLOOR_BACK_Y);
+    ctx.lineTo(view.maxX, FLOOR_BACK_Y);
+    ctx.stroke();
+
+    if (goldenAfterglow > 0.01) {
+      const airAlpha = allBroken ? 0.06 * goldenAfterglow : (0.05 + (1 - currentAmbient) * 0.09);
+      const airGrad = safeRadialGrad(SHELF_CENTER_X, 340, 20, SHELF_CENTER_X, 410, 560);
+      airGrad.addColorStop(0, `rgba(255, 226, 152, ${airAlpha.toFixed(3)})`);
+      airGrad.addColorStop(0.55, `rgba(255, 205, 115, ${(airAlpha * 0.35).toFixed(3)})`);
+      airGrad.addColorStop(1, 'rgba(255, 195, 100, 0)');
+      ctx.fillStyle = airGrad;
+      ctx.fillRect(view.minX, view.minY, view.maxX - view.minX, view.maxY - view.minY);
+    }
+  }
+
+  // 2. エッジをぼかした5灯分のソフトスポットライト光束と、光の中にゆっくり舞う極小チリ粒子
+  function drawSoftSpotlightBeamsAndDust() {
+    let anyBeamActive = false;
+    for (const lt of ceilingLights) {
+      if (lt.intensity > 0.005) {
+        anyBeamActive = true;
+        break;
+      }
+    }
+    if (!anyBeamActive) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    for (const lt of ceilingLights) {
+      if (lt.intensity <= 0.005) continue;
+
+      const dx = lt.aimX - lt.x;
+      const dy = Math.max(80, lt.aimY - lt.y);
+      const rot = Math.atan2(-dx, dy);
+      const distToShelf = Math.hypot(dx, dy);
+      const beamLen = distToShelf * 1.92;
+      const beamWidth = (255 * currentBeamSpread);
+
+      // 柔らかい外周ハロー層と中心のソフト集光層の2層を事前生成ボケテクスチャで描画
+      const baseAlpha = clamp(0.18 * lt.intensity * currentBeamBoost, 0, 0.56);
+
+      ctx.save();
+      ctx.translate(lt.x, lt.y + 10);
+      ctx.rotate(rot);
+
+      ctx.globalAlpha = baseAlpha * 0.72;
+      ctx.drawImage(beamCanvas, -beamWidth * 0.72, 0, beamWidth * 1.44, beamLen);
+
+      ctx.globalAlpha = baseAlpha;
+      ctx.drawImage(beamCanvas, -beamWidth * 0.44, 0, beamWidth * 0.88, beamLen * 0.96);
+
+      ctx.restore();
+    }
+
+    // 光の中にゆっくり舞う極小のチリ粒子（点灯中のビーム内部に入った粒子だけが柔らかく輝く）
+    for (const dm of lightDustMotes) {
+      let illum = 0;
+      for (const lt of ceilingLights) {
+        if (lt.intensity <= 0.01) continue;
+        const dx = lt.aimX - lt.x;
+        const dy = Math.max(80, lt.aimY - lt.y);
+        const len = Math.hypot(dx, dy);
+        const ux = dx / len;
+        const uy = dy / len;
+
+        const px = dm.x - lt.x;
+        const py = dm.y - (lt.y + 10);
+        const along = px * ux + py * uy;
+        if (along <= 6 || along > len * 1.85) continue;
+
+        const perp = Math.abs(px * (-uy) + py * ux);
+        const halfCone = (14 + (along / (len * 1.85)) * 122) * currentBeamSpread;
+        if (perp < halfCone) {
+          const dNorm = perp / halfCone;
+          const bell = Math.pow(Math.cos(dNorm * Math.PI * 0.5), 2.1);
+          const vFade = Math.pow(clamp(1 - along / (len * 1.9), 0, 1), 0.7);
+          illum += bell * vFade * lt.intensity * currentBeamBoost;
+        }
+      }
+
+      if (illum > 0.03) {
+        const shimmer = 0.65 + 0.35 * Math.sin(globalTime * 2.6 + dm.phase);
+        const alpha = clamp(illum * 0.58 * shimmer, 0, 0.82);
+
+        const haloR = dm.r * 2.8;
+        const hGrad = safeRadialGrad(dm.x, dm.y, 0.1, dm.x, dm.y, haloR);
+        hGrad.addColorStop(0, `rgba(255, 250, 232, ${alpha.toFixed(3)})`);
+        hGrad.addColorStop(0.45, `rgba(255, 238, 195, ${(alpha * 0.42).toFixed(3)})`);
+        hGrad.addColorStop(1, 'rgba(255, 230, 180, 0)');
+        ctx.fillStyle = hGrad;
+        ctx.beginPath();
+        safeArc(dm.x, dm.y, haloR);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 3. 天井の5灯の小さなスポットライト器具本体の描画（もともと5個並んでいた証として常に天井に残る）
+  function drawCeilingSpotlights() {
+    const everydayT = allBroken ? easeInOutCubic(clamp((afterLossTime - 1.5) / 3.5, 0, 1)) : 0;
+
+    ctx.save();
+    // 天井ダクトレール
+    const railGrad = safeLinearGrad(0, RAIL_Y - 3, 0, RAIL_Y + 4);
+    railGrad.addColorStop(0, mixRgbStr([58, 62, 76], [138, 142, 152], everydayT));
+    railGrad.addColorStop(0.5, mixRgbStr([36, 40, 52], [112, 116, 126], everydayT));
+    railGrad.addColorStop(1, mixRgbStr([20, 22, 30], [88, 92, 102], everydayT));
+    ctx.fillStyle = railGrad;
+    ctx.beginPath();
+    ctx.roundRect
+      ? ctx.roundRect(RAIL_X1, RAIL_Y - 3, RAIL_X2 - RAIL_X1, 7, 3.5)
+      : ctx.rect(RAIL_X1, RAIL_Y - 3, RAIL_X2 - RAIL_X1, 7);
+    ctx.fill();
+
+    // 5灯のスポットライトハウジング
+    for (const lt of ceilingLights) {
+      const dx = lt.aimX - lt.x;
+      const dy = Math.max(80, lt.aimY - lt.y);
+      const rot = Math.atan2(-dx, dy);
+
+      ctx.save();
+      ctx.translate(lt.x, lt.y);
+
+      // レール接合マウントと短い支柱
+      ctx.fillStyle = mixRgbStr([45, 49, 62], [105, 110, 120], everydayT);
+      ctx.fillRect(-5, -8, 10, 8);
+      ctx.beginPath();
+      safeArc(0, 0, 4.2);
+      ctx.fill();
+
+      // 首振り灯具シェード
+      ctx.rotate(rot);
+      const bodyGrad = safeLinearGrad(-9, 0, 9, 0);
+      bodyGrad.addColorStop(0, mixRgbStr([30, 33, 44], [86, 90, 100], everydayT));
+      bodyGrad.addColorStop(0.45, mixRgbStr([68, 74, 92], [136, 142, 154], everydayT));
+      bodyGrad.addColorStop(1, mixRgbStr([22, 24, 34], [72, 76, 86], everydayT));
+
+      ctx.beginPath();
+      ctx.moveTo(-6.5, -2);
+      ctx.lineTo(6.5, -2);
+      ctx.lineTo(9.5, 18);
+      ctx.lineTo(-9.5, 18);
+      ctx.closePath();
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+      ctx.strokeStyle = mixRgbStr([92, 98, 118], [156, 160, 170], everydayT, 0.55);
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+
+      // 先端レンズ面（点灯中は暖白金に輝き、割れた星の分は消灯して暗いガラス面になる）
+      if (lt.intensity > 0.01 || lt.afterglow > 0.01) {
+        const glowAmt = clamp(lt.intensity + lt.afterglow * 0.35, 0, 1);
+        ctx.fillStyle = mixRgbStr([55, 46, 38], [255, 250, 232], clamp(lt.intensity * 0.95 + lt.afterglow * 0.4, 0, 1));
+        ctx.beginPath();
+        safeEllipse(0, 18, 8.8, 3.2);
+        ctx.fill();
+
+        const flareR = 16 + 10 * lt.intensity;
+        const flareGrad = safeRadialGrad(0, 19, 1, 0, 19, flareR);
+        flareGrad.addColorStop(0, `rgba(255, 248, 220, ${(0.72 * glowAmt).toFixed(3)})`);
+        flareGrad.addColorStop(0.45, `rgba(255, 226, 162, ${(0.28 * glowAmt).toFixed(3)})`);
+        flareGrad.addColorStop(1, 'rgba(255, 215, 140, 0)');
+        ctx.fillStyle = flareGrad;
+        ctx.beginPath();
+        safeArc(0, 19, flareR);
+        ctx.fill();
+      } else {
+        // 消灯状態の冷えたレンズ
+        ctx.fillStyle = mixRgbStr([18, 21, 28], [62, 66, 76], everydayT);
+        ctx.beginPath();
+        safeEllipse(0, 18, 8.6, 3.0);
+        ctx.fill();
+        ctx.strokeStyle = mixRgbStr([48, 53, 66], [104, 108, 118], everydayT, 0.7);
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // 4. 滑らかな光沢展示板＋星と連動する逆さ映り込み・色の光のたまり（コースティクス）・接地影
+  function drawGlossyDisplayShelf() {
+    const everydayT = allBroken ? easeInOutCubic(clamp((afterLossTime - 1.5) / 3.5, 0, 1)) : 0;
+
+    ctx.save();
+    // 棚下の壁面ドロップシャドウ
+    const wallShadow = safeLinearGrad(0, SHELF_FRONT_Y + SHELF_THICK, 0, SHELF_FRONT_Y + SHELF_THICK + 46);
+    wallShadow.addColorStop(0, everydayT > 0.5 ? 'rgba(38, 42, 54, 0.22)' : 'rgba(0, 0, 0, 0.56)');
+    wallShadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = wallShadow;
+    ctx.beginPath();
+    ctx.moveTo(SHELF_FRONT_X1 + 8, SHELF_FRONT_Y + SHELF_THICK);
+    ctx.lineTo(SHELF_FRONT_X2 - 8, SHELF_FRONT_Y + SHELF_THICK);
+    ctx.lineTo(SHELF_FRONT_X2 - 30, SHELF_FRONT_Y + SHELF_THICK + 46);
+    ctx.lineTo(SHELF_FRONT_X1 + 30, SHELF_FRONT_Y + SHELF_THICK + 46);
+    ctx.closePath();
+    ctx.fill();
+
+    // 滑らかな光沢のある展示板上面（固定の丸いくぼみは一切無し）
+    const topGrad = safeLinearGrad(0, SHELF_BACK_Y, 0, SHELF_FRONT_Y);
+    topGrad.addColorStop(0, mixRgbStr([24, 25, 34], [106, 110, 118], everydayT));
+    topGrad.addColorStop(0.52, mixRgbStr([38, 40, 52], [126, 130, 138], everydayT));
+    topGrad.addColorStop(1, mixRgbStr([54, 56, 70], [146, 150, 158], everydayT));
+
+    ctx.beginPath();
+    ctx.moveTo(SHELF_BACK_X1, SHELF_BACK_Y);
+    ctx.lineTo(SHELF_BACK_X2, SHELF_BACK_Y);
+    ctx.lineTo(SHELF_FRONT_X2, SHELF_FRONT_Y);
+    ctx.lineTo(SHELF_FRONT_X1, SHELF_FRONT_Y);
+    ctx.closePath();
+    ctx.fillStyle = topGrad;
+    ctx.fill();
+
+    // 展示板上面でクリップし、光沢グロス反射・スポットライト照射だまり・逆さ映り込み・コースティクス・接地影を描画
+    ctx.save();
+    ctx.clip();
+
+    // 鏡面ラッカー天板の斜めスペキュラ光沢シマー（滑らかな平面光沢感の強調）
+    const sheenGrad = safeLinearGrad(260, SHELF_BACK_Y, 740, SHELF_FRONT_Y + 40);
+    sheenGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    sheenGrad.addColorStop(0.36, everydayT > 0.5 ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.055)');
+    sheenGrad.addColorStop(0.50, everydayT > 0.5 ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.095)');
+    sheenGrad.addColorStop(0.64, 'rgba(255, 255, 255, 0)');
+    sheenGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = sheenGrad;
+    ctx.fillRect(SHELF_FRONT_X1, SHELF_BACK_Y, SHELF_FRONT_X2 - SHELF_FRONT_X1, SHELF_FRONT_Y - SHELF_BACK_Y);
+
+    // 点灯中の各スポットライトが棚面に落とす柔らかい光のプール
+    for (const lt of ceilingLights) {
+      if (lt.intensity <= 0.01) continue;
+      const poolR = 115 * currentBeamSpread;
+      const poolAlpha = clamp(0.14 * lt.intensity * currentBeamBoost, 0, 0.36);
+      const poolGrad = safeRadialGrad(lt.aimX, SHELF_LINE_Y - 6, 6, lt.aimX, SHELF_LINE_Y - 6, poolR);
+      poolGrad.addColorStop(0, `rgba(255, 240, 198, ${poolAlpha.toFixed(3)})`);
+      poolGrad.addColorStop(0.58, `rgba(255, 224, 162, ${(poolAlpha * 0.36).toFixed(3)})`);
+      poolGrad.addColorStop(1, 'rgba(255, 215, 145, 0)');
+      ctx.fillStyle = poolGrad;
+      ctx.beginPath();
+      safeEllipse(lt.aimX, SHELF_LINE_Y - 6, poolR, poolR * 0.34);
+      ctx.fill();
+    }
+
+    // 各星と一緒に移動する：(A) 淡い逆さ映り込み、(B) 星の色が透けて落ちる楕円状コースティクス、(C) 接地影
+    for (const st of stars) {
+      if (st.state === 'broken') continue;
+
+      let presence = 1.0;
+      if (st.state === 'falling') {
+        presence = clamp(1 - (st.fallCenterY - (SHELF_LINE_Y + DROP_THRESHOLD - STAR_FOOT_OFFSET)) / 55, 0, 1);
+      }
+      if (presence <= 0.01) continue;
+
+      let bounceLift = 0;
+      if (st.tapBounceTimer > 0) {
+        const u = 1 - st.tapBounceTimer / 0.36;
+        bounceLift = Math.sin(u * Math.PI) * Math.exp(-u * 2.2) * 10;
+      }
+
+      const footY = Math.min(SHELF_FRONT_Y - 1.5, st.baseY);
+      const sc = st.scale;
+
+      // スポットライトからの入射角に応じてコースティクスがわずかに反対側へ透けて伸びる
+      const myLt = ceilingLights[st.index];
+      const lightShiftX = myLt ? clamp((st.x - myLt.x) * 0.045, -12, 12) : 0;
+
+      // (A) 棚面に映る星の色の淡い逆さ映り込み（鏡面展示板への上下反転クリスタル反射）
+      ctx.save();
+      ctx.translate(st.x, footY + 1 + bounceLift * 0.25);
+      ctx.scale(sc, -sc * 0.36);
+
+      const reflAlpha = (0.30 - clamp(bounceLift / 60, 0, 0.12)) * presence;
+      const reflGrad = safeLinearGrad(0, 0, 0, STAR_RADIUS * 1.9);
+      reflGrad.addColorStop(0, mixRgbStr(st.palette.lightRgb, st.palette.rgb, 0.35, reflAlpha));
+      reflGrad.addColorStop(0.55, mixRgbStr(st.palette.rgb, st.palette.deepRgb, 0.35, reflAlpha * 0.58));
+      reflGrad.addColorStop(1, mixRgbStr(st.palette.deepRgb, [20, 22, 30], 0.5, 0));
+
+      ctx.beginPath();
+      STAR_BASE_PTS.forEach((p, idx) => {
+        const px = p.x;
+        const py = p.y + STAR_FOOT_OFFSET;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = reflGrad;
+      ctx.fill();
+
+      // 逆さ映り込み内部の明るいファセット反射
+      ctx.beginPath();
+      STAR_BEVEL_PTS.forEach((p, idx) => {
+        const px = p.x * 0.85;
+        const py = p.y * 0.85 + STAR_FOOT_OFFSET;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = mixRgbStr(st.palette.lightRgb, [255, 255, 255], 0.45, reflAlpha * 0.45);
+      ctx.fill();
+      ctx.restore();
+
+      // (B) 星の色が透けて落ちる楕円状の光のたまり（カラー・コースティクス）
+      const caustX = st.x + lightShiftX;
+      const caustY = footY - 1.5;
+      const caustRx = 44 * sc;
+      const caustRy = 12.5 * sc;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const cOuter = safeRadialGrad(caustX, caustY, 2, caustX, caustY, caustRx);
+      cOuter.addColorStop(0, mixRgbStr(st.palette.lightRgb, [255, 255, 255], 0.32, 0.48 * presence));
+      cOuter.addColorStop(0.45, mixRgbStr(st.palette.rgb, st.palette.lightRgb, 0.25, 0.34 * presence));
+      cOuter.addColorStop(0.78, mixRgbStr(st.palette.rgb, st.palette.deepRgb, 0.30, 0.14 * presence));
+      cOuter.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = cOuter;
+      ctx.beginPath();
+      safeEllipse(caustX, caustY, caustRx, caustRy);
+      ctx.fill();
+
+      // コースティクス内部の透き通った集光楕円リング
+      ctx.strokeStyle = mixRgbStr(st.palette.lightRgb, [255, 255, 255], 0.45, 0.34 * presence);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      safeEllipse(caustX, caustY + 0.5, caustRx * 0.56, caustRy * 0.52);
+      ctx.stroke();
+      ctx.restore();
+
+      // (C) 星と一緒に移動する接地影（足元全体のアンビエント影＋左右2本の接地足の濃いコンタクト影）
+      const shadowScale = 1 - clamp(bounceLift / 38, 0, 0.45);
+      const aoRx = 34 * sc * shadowScale;
+      const aoRy = 7.8 * sc * shadowScale;
+      const aoGrad = safeRadialGrad(st.x, footY, 2, st.x, footY, aoRx);
+      aoGrad.addColorStop(0, `rgba(4, 5, 12, ${(0.58 * presence * shadowScale).toFixed(3)})`);
+      aoGrad.addColorStop(0.62, `rgba(6, 8, 16, ${(0.28 * presence * shadowScale).toFixed(3)})`);
+      aoGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aoGrad;
+      ctx.beginPath();
+      safeEllipse(st.x, footY, aoRx, aoRy);
+      ctx.fill();
+
+      // 星の2本の足（±28.2px）直下のピンポイント接地影
+      const footOffsetX = STAR_RADIUS * Math.sin(Math.PI / 5) * sc * Math.cos(st.rollAngle);
+      [-footOffsetX, footOffsetX].forEach(fx => {
+        const fGrad = safeRadialGrad(st.x + fx, footY + 0.5, 0.5, st.x + fx, footY + 0.5, 10.5 * sc);
+        fGrad.addColorStop(0, `rgba(2, 3, 8, ${(0.76 * presence * shadowScale).toFixed(3)})`);
+        fGrad.addColorStop(1, 'rgba(2, 3, 8, 0)');
+        ctx.fillStyle = fGrad;
+        ctx.beginPath();
+        safeEllipse(st.x + fx, footY + 0.5, 10.5 * sc, 3.6 * sc);
+        ctx.fill();
+      });
+    }
+
+    ctx.restore(); // 棚上面クリップ解除
+
+    // 棚奥エッジの繊細な境界線
+    ctx.strokeStyle = mixRgbStr([16, 18, 25], [88, 92, 100], everydayT, 0.82);
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(SHELF_BACK_X1, SHELF_BACK_Y);
+    ctx.lineTo(SHELF_BACK_X2, SHELF_BACK_Y);
+    ctx.stroke();
+
+    // 棚板前面の厚み 24px（ピアノラッカー鏡面フロントパネル）
+    const frontGrad = safeLinearGrad(0, SHELF_FRONT_Y, 0, SHELF_FRONT_Y + SHELF_THICK);
+    frontGrad.addColorStop(0, mixRgbStr([48, 50, 64], [122, 126, 134], everydayT));
+    frontGrad.addColorStop(0.22, mixRgbStr([28, 30, 40], [98, 102, 110], everydayT));
+    frontGrad.addColorStop(1, mixRgbStr([15, 16, 22], [76, 80, 88], everydayT));
+    ctx.fillStyle = frontGrad;
+    ctx.fillRect(SHELF_FRONT_X1, SHELF_FRONT_Y, SHELF_FRONT_X2 - SHELF_FRONT_X1, SHELF_THICK);
+
+    // 手前縁ギリギリに置かれた星の色光が棚板前面の厚みにもほんのり映り込むエッジ反射
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(SHELF_FRONT_X1, SHELF_FRONT_Y, SHELF_FRONT_X2 - SHELF_FRONT_X1, SHELF_THICK);
+    ctx.clip();
+    for (const st of stars) {
+      if (st.state === 'broken') continue;
+      let edgePresence = 1.0;
+      if (st.state === 'falling') {
+        edgePresence = clamp(1 - (st.fallCenterY - (SHELF_LINE_Y + DROP_THRESHOLD - STAR_FOOT_OFFSET)) / 40, 0, 1);
+      }
+      if (edgePresence <= 0.01) continue;
+      const eGrad = safeRadialGrad(st.x, SHELF_FRONT_Y + 2, 2, st.x, SHELF_FRONT_Y + 4, 38 * st.scale);
+      eGrad.addColorStop(0, mixRgbStr(st.palette.lightRgb, [255, 255, 255], 0.3, 0.34 * edgePresence));
+      eGrad.addColorStop(0.55, mixRgbStr(st.palette.rgb, st.palette.deepRgb, 0.3, 0.16 * edgePresence));
+      eGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = eGrad;
+      ctx.fillRect(st.x - 42 * st.scale, SHELF_FRONT_Y, 84 * st.scale, SHELF_THICK);
+    }
+    ctx.restore();
+
+    // 棚板手前角のシャープな鏡面ベベルハイライト
+    const rimGrad = safeLinearGrad(SHELF_FRONT_X1, 0, SHELF_FRONT_X2, 0);
+    rimGrad.addColorStop(0, mixRgbStr([76, 80, 98], [164, 168, 176], everydayT, 0.45));
+    rimGrad.addColorStop(0.5, mixRgbStr([152, 158, 182], [210, 214, 222], everydayT, 0.85));
+    rimGrad.addColorStop(1, mixRgbStr([76, 80, 98], [164, 168, 176], everydayT, 0.45));
+    ctx.strokeStyle = rimGrad;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(SHELF_FRONT_X1, SHELF_FRONT_Y + 0.75);
+    ctx.lineTo(SHELF_FRONT_X2, SHELF_FRONT_Y + 0.75);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // 鋭い十字プリズムハイライト描画
+  function drawCrispSparkle(x, y, rad, alpha) {
+    if (!(rad > 0.5) || !(alpha > 0.01)) return;
+    const a = clamp(alpha, 0, 1);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = `rgba(255, 255, 255, ${a.toFixed(3)})`;
+    for (let k = 0; k < 2; k++) {
+      ctx.beginPath();
+      const rLong = k === 0 ? rad : rad * 0.60;
+      const rThin = rad * 0.13;
+      if (k === 1) ctx.rotate(Math.PI / 4);
+      ctx.moveTo(0, -rLong);
+      ctx.quadraticCurveTo(rThin, -rThin, rLong, 0);
+      ctx.quadraticCurveTo(rThin, rThin, 0, rLong);
+      ctx.quadraticCurveTo(-rThin, rThin, -rLong, 0);
+      ctx.quadraticCurveTo(-rThin, -rThin, 0, -rLong);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 5. 五芒星立体クリスタルの描画（均一な白枠線を完全撤廃・側面厚みベベル面＋内側屈折ハイライト＋1.5〜2秒周期の斜めシャープ光沢）
+  function drawCrystalStar(st, idleP2, idleP3) {
+    if (st.state === 'broken') return;
+
+    let bounceY = 0;
+    let tapScale = 1.0;
+    if (st.tapBounceTimer > 0) {
+      const u = 1 - st.tapBounceTimer / 0.36;
+      bounceY = -Math.sin(u * Math.PI) * Math.exp(-u * 2.2) * 10;
+      tapScale = 1 + Math.sin(u * Math.PI * 2) * 0.035 * (1 - u);
+    }
+
+    let pulseScale = 1.0;
+    if (idleP3 > 0 && st.state !== 'falling') {
+      const beat = Math.pow(0.5 + 0.5 * Math.sin(globalTime * 3.2 + st.floatSeed), 2);
+      pulseScale = 1.0 + 0.03 * beat * idleP3;
+    }
+
+    const totalScale = Math.max(0.5, st.scale * tapScale * pulseScale);
+    const pitch = st.tiltPitch;
+    const roll = st.rollAngle;
+
+    let centerX = st.x;
+    const centerY = (st.state === 'falling')
+      ? st.fallCenterY
+      : st.baseY - STAR_FOOT_OFFSET * totalScale + bounceY;
+
+    // 手前縁でグラグラ傾いているときの微振動
+    if (st.state === 'dragging' && st.dragOffset >= EDGE_TIP_START) {
+      const edgeFrac = clamp((st.dragOffset - EDGE_TIP_START) / (DROP_THRESHOLD - EDGE_TIP_START), 0, 1);
+      centerX += Math.sin(globalTime * 64 + st.index) * 1.7 * edgeFrac;
+    }
+
+    const cosP = Math.cos(pitch);
+    const sinP = Math.sin(pitch);
+    const cosR = Math.cos(roll);
+    const sinR = Math.sin(roll);
+
+    function project3D(lx, ly, lz) {
+      const rx = lx * cosR - ly * sinR;
+      const ry0 = lx * sinR + ly * cosR;
+      const ry = ry0 * cosP - lz * sinP;
+      const rz = clamp(ry0 * sinP + lz * cosP, -220, 220);
+      const persp = 440 / (440 - rz);
+      return {
+        x: centerX + rx * totalScale * persp,
+        y: centerY + ry * totalScale * persp
+      };
+    }
+
+    const zBack = -STAR_THICK_Z * 0.52;
+    const zGirdle = 0.5;
+    const zBevel = 8.2;
+    const zApex = 14.2;
+
+    const backPts   = STAR_BASE_PTS.map(p => project3D(p.x * 0.96, p.y * 0.96, zBack));
+    const girdlePts = STAR_BASE_PTS.map(p => project3D(p.x, p.y, zGirdle));
+    const bevelPts  = STAR_BEVEL_PTS.map(p => project3D(p.x, p.y, zBevel));
+    const apexPt    = project3D(0, 0, zApex);
+
+    // 内側パビリオン屈折頂点（内部で全反射するプリズム構造）
+    const innerRefractPts = STAR_BASE_PTS.map((p, i) => {
+      const s = (i % 2 === 0) ? 0.48 : 0.60;
+      const twist = 0.16;
+      const tx = p.x * Math.cos(twist) - p.y * Math.sin(twist);
+      const ty = p.x * Math.sin(twist) + p.y * Math.cos(twist);
+      return project3D(tx * s, ty * s, 4.5);
+    });
+
+    const pal = st.palette;
+    const lightDir = { x: -0.34, y: -0.72, z: 0.60 };
+
+    ctx.save();
+
+    if (idleP3 > 0.02 && st.state !== 'falling') {
+      const haloR = Math.max(20, 66 * totalScale);
+      const haloGrad = safeRadialGrad(centerX, centerY, 16, centerX, centerY, haloR);
+      haloGrad.addColorStop(0, mixRgbStr(pal.rgb, [255, 240, 190], 0.5, 0.25 * idleP3));
+      haloGrad.addColorStop(1, 'rgba(255, 230, 170, 0)');
+      ctx.fillStyle = haloGrad;
+      ctx.beginPath();
+      safeArc(centerX, centerY, haloR);
+      ctx.fill();
+    }
+
+    // (1) 外周ガードル厚み側面 (zGirdle <-> zBack)：深い宝石ガラスの厚み層
+    for (let i = 0; i < 10; i++) {
+      const ni = (i + 1) % 10;
+      const g0 = girdlePts[i];
+      const g1 = girdlePts[ni];
+      const b1 = backPts[ni];
+      const b0 = backPts[i];
+
+      const nx = (g1.y - g0.y);
+      const ny = -(g1.x - g0.x);
+      const nLen = Math.hypot(nx, ny) || 1;
+      const sideDot = (nx / nLen) * lightDir.x + (ny / nLen) * lightDir.y;
+
+      ctx.beginPath();
+      ctx.moveTo(g0.x, g0.y);
+      ctx.lineTo(g1.x, g1.y);
+      ctx.lineTo(b1.x, b1.y);
+      ctx.lineTo(b0.x, b0.y);
+      ctx.closePath();
+
+      if (sideDot > 0.15) {
+        ctx.fillStyle = mixRgbStr(pal.rgb, pal.lightRgb, clamp(sideDot * 0.65, 0, 0.6), 0.96);
+      } else {
+        ctx.fillStyle = mixRgbStr(pal.deepRgb, [14, 14, 26], clamp(-sideDot * 0.45, 0.1, 0.48), 0.97);
+      }
+      ctx.fill();
+    }
+
+    // (2) ベースガラス透過ボディ（内部の深い透明グラデーション）
+    ctx.beginPath();
+    girdlePts.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.closePath();
+    const coreBodyGrad = safeRadialGrad(
+      apexPt.x - 12 * totalScale, apexPt.y - 16 * totalScale, 3,
+      centerX, centerY, Math.max(12, STAR_RADIUS * 1.05 * totalScale)
+    );
+    coreBodyGrad.addColorStop(0, pal.bright);
+    coreBodyGrad.addColorStop(0.46, pal.mid);
+    coreBodyGrad.addColorStop(1, pal.core);
+    ctx.fillStyle = coreBodyGrad;
+    ctx.fill();
+
+    // (3) 側面の厚みベベル面（外周ガードル girdlePts と内側クラウン輪郭 bevelPts の間の10枚の立体斜めカット面）
+    for (let i = 0; i < 10; i++) {
+      const ni = (i + 1) % 10;
+      const g0 = girdlePts[i];
+      const g1 = girdlePts[ni];
+      const v1 = bevelPts[ni];
+      const v0 = bevelPts[i];
+
+      const midX = (g0.x + g1.x + v0.x + v1.x) * 0.25 - centerX;
+      const midY = (g0.y + g1.y + v0.y + v1.y) * 0.25 - centerY;
+      const mLen = Math.hypot(midX, midY, 18) || 1;
+      const dot = (midX * lightDir.x + midY * lightDir.y + 18 * lightDir.z) / mLen;
+
+      ctx.beginPath();
+      ctx.moveTo(g0.x, g0.y);
+      ctx.lineTo(g1.x, g1.y);
+      ctx.lineTo(v1.x, v1.y);
+      ctx.lineTo(v0.x, v0.y);
+      ctx.closePath();
+
+      const bevGrad = safeLinearGrad(v0.x, v0.y, g1.x, g1.y);
+      if (dot > 0.34) {
+        const hi = clamp((dot - 0.34) / 0.66, 0, 1);
+        bevGrad.addColorStop(0, mixRgbStr(pal.lightRgb, [255, 255, 255], 0.45 + hi * 0.48, 0.92));
+        bevGrad.addColorStop(1, mixRgbStr(pal.rgb, pal.lightRgb, 0.35 + hi * 0.40, 0.88));
+      } else if (dot > 0.0) {
+        bevGrad.addColorStop(0, mixRgbStr(pal.rgb, pal.lightRgb, 0.30, 0.82));
+        bevGrad.addColorStop(1, mixRgbStr(pal.deepRgb, pal.rgb, 0.55, 0.88));
+      } else {
+        const shd = clamp(-dot, 0, 1);
+        bevGrad.addColorStop(0, mixRgbStr(pal.deepRgb, [12, 10, 24], 0.22 + shd * 0.30, 0.90));
+        bevGrad.addColorStop(1, mixRgbStr(pal.deepRgb, pal.lightRgb, 0.18, 0.86));
+      }
+      ctx.fillStyle = bevGrad;
+      ctx.fill();
+    }
+
+    // (4) 内側の屈折ハイライト（背面パビリオン全反射プリズム層）
+    for (let i = 0; i < 10; i++) {
+      const ni = (i + 1) % 10;
+      const r0 = innerRefractPts[i];
+      const r1 = innerRefractPts[ni];
+      const v0 = bevelPts[i];
+
+      ctx.beginPath();
+      ctx.moveTo(apexPt.x, apexPt.y);
+      ctx.lineTo(r0.x, r0.y);
+      ctx.lineTo(r1.x, r1.y);
+      ctx.closePath();
+      const shimmerWave = 0.5 + 0.5 * Math.sin(globalTime * 2.5 + i * 1.1 + st.floatSeed);
+      ctx.fillStyle = (i % 2 === 0) ? pal.refractA : pal.refractB;
+      ctx.globalAlpha = 0.18 + 0.18 * shimmerWave;
+      ctx.fill();
+
+      // 内側斜め屈折スリット光（クリスタル内部の鋭い反射面）
+      if (i % 2 === 0) {
+        ctx.beginPath();
+        ctx.moveTo(r0.x, r0.y);
+        ctx.lineTo(v0.x, v0.y);
+        ctx.lineTo(r1.x, r1.y);
+        ctx.closePath();
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = (i === 0 || i === 8) ? 0.34 : 0.14;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    // (5) 中央クラウン多面カットファセット (bevelPts -> apexPt)
+    for (let i = 0; i < 10; i++) {
+      const ni = (i + 1) % 10;
+      const v0 = bevelPts[i];
+      const v1 = bevelPts[ni];
+
+      const mx = (v0.x + v1.x) * 0.5 - apexPt.x;
+      const my = (v0.y + v1.y) * 0.5 - apexPt.y;
+      const len = Math.hypot(mx, my, 20) || 1;
+      const dot = (mx * lightDir.x + my * lightDir.y + 20 * lightDir.z) / len;
+
+      ctx.beginPath();
+      ctx.moveTo(apexPt.x, apexPt.y);
+      ctx.lineTo(v0.x, v0.y);
+      ctx.lineTo(v1.x, v1.y);
+      ctx.closePath();
+
+      if (dot > 0.28) {
+        const shine = clamp((dot - 0.28) / 0.72, 0, 1);
+        ctx.fillStyle = (i % 2 === 0)
+          ? `rgba(255, 255, 255, ${(0.14 + shine * 0.40).toFixed(3)})`
+          : mixRgbStr(pal.lightRgb, [255, 255, 255], 0.62, 0.18 + shine * 0.28);
+      } else {
+        const shade = clamp((0.28 - dot) / 0.9, 0, 1);
+        ctx.fillStyle = mixRgbStr(pal.deepRgb, [8, 8, 20], 0.4, 0.10 + shade * 0.24);
+      }
+      ctx.fill();
+    }
+
+    // 受光側の内部ベベル稜線のみに部分的なスペキュラハイライトを乗せる（外周の均一白線は描かない）
+    for (let i = 0; i < 10; i++) {
+      const ni = (i + 1) % 10;
+      const v0 = bevelPts[i];
+      const v1 = bevelPts[ni];
+      const mx = (v0.x + v1.x) * 0.5 - centerX;
+      const my = (v0.y + v1.y) * 0.5 - centerY;
+      if (mx * lightDir.x + my * lightDir.y > 0) {
+        ctx.strokeStyle = mixRgbStr(pal.lightRgb, [255, 255, 255], 0.72, 0.58);
+        ctx.lineWidth = 1.05;
+        ctx.beginPath();
+        ctx.moveTo(v0.x, v0.y);
+        ctx.lineTo(v1.x, v1.y);
+        ctx.stroke();
+      }
+    }
+
+    // (6) 1.5〜2秒おきに星の表面を斜めに走るシャープな光沢アニメーション＋タップ閃光
+    const cycleT = (globalTime + st.shimmerOffset) % st.shimmerPeriod;
+    const sweepDuration = 0.40;
+
+    if (cycleT < sweepDuration || st.tapFlashTimer > 0) {
+      ctx.save();
+      ctx.beginPath();
+      girdlePts.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.closePath();
+      ctx.clip();
+
+      ctx.translate(centerX, centerY);
+      ctx.rotate(-0.62);
+
+      if (cycleT < sweepDuration) {
+        const su = easeInOutCubic(cycleT / sweepDuration);
+        const sx = lerp(-82, 82, su) * totalScale;
+        const env = Math.sin((cycleT / sweepDuration) * Math.PI);
+        const mainAlpha = clamp((0.76 + idleP2 * 0.16) * Math.pow(env, 0.45), 0, 0.95);
+
+        // シャープなメイン白銀光沢ライン
+        const mainW = 8.5 * totalScale;
+        const sGrad = safeLinearGrad(sx - mainW, 0, sx + mainW, 0);
+        sGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+        sGrad.addColorStop(0.35, `rgba(255, 255, 255, ${(mainAlpha * 0.45).toFixed(3)})`);
+        sGrad.addColorStop(0.50, `rgba(255, 255, 255, ${mainAlpha.toFixed(3)})`);
+        sGrad.addColorStop(0.65, `rgba(255, 255, 255, ${(mainAlpha * 0.45).toFixed(3)})`);
+        sGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = sGrad;
+        ctx.fillRect(sx - mainW, -75 * totalScale, mainW * 2, 150 * totalScale);
+
+        // 並走する極細セカンダリ屈折ライン
+        const subX = sx - 11.5 * totalScale;
+        const subW = 3.2 * totalScale;
+        const subGrad = safeLinearGrad(subX - subW, 0, subX + subW, 0);
+        subGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+        subGrad.addColorStop(0.5, mixRgbStr(pal.lightRgb, [255, 255, 255], 0.75, mainAlpha * 0.68));
+        subGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = subGrad;
+        ctx.fillRect(subX - subW, -75 * totalScale, subW * 2, 150 * totalScale);
+      }
+
+      if (st.tapFlashTimer > 0) {
+        const fu = 1 - st.tapFlashTimer / 0.34;
+        const fx = lerp(-78, 78, fu) * totalScale;
+        const flashGrad = safeLinearGrad(fx - 24 * totalScale, 0, fx + 24 * totalScale, 0);
+        flashGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+        flashGrad.addColorStop(0.5, `rgba(255, 255, 255, ${(0.88 * (1 - fu * 0.45)).toFixed(3)})`);
+        flashGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = flashGrad;
+        ctx.fillRect(-82 * totalScale, -82 * totalScale, 164 * totalScale, 164 * totalScale);
+      }
+
+      ctx.restore();
+    }
+
+    // ベベル肩口のブリリアントスパークル
+    const glintBoost = (cycleT < sweepDuration) ? Math.sin((cycleT / sweepDuration) * Math.PI) * 3.0 : 0;
+    drawCrispSparkle(
+      bevelPts[9].x * 0.5 + apexPt.x * 0.5,
+      bevelPts[9].y * 0.5 + apexPt.y * 0.5,
+      (6.2 + idleP2 * 2.2 + glintBoost) * totalScale,
+      0.90
+    );
+
+    ctx.restore();
+  }
+
+  // 6. 段階拡大する豪華な黄金王冠の描画（残1個で初期の約2.85倍・壊した4色すべての大粒宝石＋神々しい後光）
+  function drawGoldenCrown(st, idleP3) {
+    if (st.state === 'broken' || allBroken) return;
+
+    const stage = clamp(crownStageCount, 1, 5);
+    const spec = STAGE_SPECS[stage];
+    if (!spec || spec.crownW <= 0) return;
+
+    const floatOffset = Math.sin((globalTime / 2.3) * Math.PI * 2 + st.floatSeed) * 3.2;
+    let cx, baseY;
+
+    if (st.state === 'falling') {
+      cx = st.crownFollowX;
+      baseY = st.crownFollowY;
+    } else {
+      cx = st.x;
+      let bounceY = 0;
+      if (st.tapBounceTimer > 0) {
+        const u = 1 - st.tapBounceTimer / 0.36;
+        bounceY = -Math.sin(u * Math.PI) * Math.exp(-u * 2.2) * 8;
+      }
+      const starTopY = st.baseY - (STAR_FOOT_OFFSET + STAR_RADIUS) * st.scale + bounceY;
+      baseY = starTopY - 8 + floatOffset;
+    }
+
+    const w = Math.max(24, st.crownW);
+    const h = Math.max(16, st.crownH);
+    const halfW = w * 0.5;
+    const bandH = h * 0.33;
+    const bandRx = halfW * 0.85;
+    const ellipseRy = Math.max(2.6, w * 0.082);
+    const haloCenterY = -h * 0.50;
+
+    ctx.save();
+    ctx.translate(cx, baseY);
+
+    // 段階拡大時のゴールデンショックウェーブリング
+    if (st.crownBurstTimer > 0) {
+      const bu = 1 - st.crownBurstTimer / 0.55;
+      const bRad = lerp(w * 0.35, w * 0.98, easeOutCubic(bu));
+      ctx.strokeStyle = `rgba(255, 244, 182, ${((1 - bu) * 0.78).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.2, (1 - bu) * 4.2);
+      ctx.beginPath();
+      safeEllipse(0, haloCenterY, bRad, bRad * 0.72);
+      ctx.stroke();
+    }
+
+    // 後光（ハロー＆回転光芒レイ）：段階に応じて豪華になり、残り1個では堂々たる12本光芒の大後光が輝く
+    if (spec.rays > 0 || spec.halos > 0) {
+      const glowR = Math.max(20, w * (stage === 1 ? 0.96 : 0.74));
+      const glowGrad = safeRadialGrad(0, haloCenterY, 6, 0, haloCenterY, glowR);
+      glowGrad.addColorStop(0, stage === 1 ? 'rgba(255, 250, 210, 0.58)' : 'rgba(255, 242, 185, 0.34)');
+      glowGrad.addColorStop(0.50, stage === 1 ? 'rgba(255, 218, 112, 0.28)' : 'rgba(255, 210, 105, 0.14)');
+      glowGrad.addColorStop(1, 'rgba(255, 195, 70, 0)');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      safeArc(0, haloCenterY, glowR);
+      ctx.fill();
+
+      // ゆっくり回転する黄金の放射状後光レイ（サンバースト）
+      if (spec.rays > 0) {
+        ctx.save();
+        ctx.translate(0, haloCenterY);
+        ctx.rotate(globalTime * 0.22);
+        const rayCount = spec.rays;
+        const rayOuter = w * (stage === 1 ? 0.94 : 0.70);
+        const rayHalfAng = (Math.PI / rayCount) * (stage === 1 ? 0.38 : 0.28);
+
+        for (let r = 0; r < rayCount; r++) {
+          const ang = (r / rayCount) * Math.PI * 2;
+          const pulse = 0.88 + 0.12 * Math.sin(globalTime * 2.8 + r * 1.3);
+          const len = rayOuter * (r % 2 === 0 ? 1.0 : 0.76) * pulse;
+          const rGrad = safeRadialGrad(0, 0, w * 0.15, 0, 0, len);
+          rGrad.addColorStop(0, stage === 1 ? 'rgba(255, 248, 200, 0.42)' : 'rgba(255, 242, 185, 0.24)');
+          rGrad.addColorStop(0.65, stage === 1 ? 'rgba(255, 222, 120, 0.16)' : 'rgba(255, 216, 115, 0.08)');
+          rGrad.addColorStop(1, 'rgba(255, 210, 95, 0)');
+
+          ctx.fillStyle = rGrad;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(Math.cos(ang - rayHalfAng) * len, Math.sin(ang - rayHalfAng) * len * 0.82);
+          ctx.lineTo(Math.cos(ang + rayHalfAng) * len, Math.sin(ang + rayHalfAng) * len * 0.82);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // 多重後光リング
+      for (let hIdx = 0; hIdx < spec.halos; hIdx++) {
+        const rr = w * (0.46 + hIdx * 0.13);
+        const alpha = (stage === 1 ? 0.62 : 0.38) - hIdx * 0.14;
+        ctx.strokeStyle = `rgba(255, 240, 168, ${Math.max(0.1, alpha).toFixed(3)})`;
+        ctx.lineWidth = (stage === 1 ? 2.1 : 1.5) - hIdx * 0.35;
+        ctx.beginPath();
+        safeEllipse(0, haloCenterY, rr, rr * 0.72);
+        ctx.stroke();
+      }
+    }
+
+    // 残り1個の大王冠では内側にロイヤルクリムゾン／ゴールデンベルベットの立体クッション冠帽を覗かせる
+    if (stage <= 2) {
+      const capGrad = safeRadialGrad(-w * 0.1, -h * 0.58, 4, 0, -h * 0.42, halfW * 0.78);
+      capGrad.addColorStop(0, stage === 1 ? '#ffd86e' : '#e0a428');
+      capGrad.addColorStop(0.55, stage === 1 ? '#c97e0e' : '#a86808');
+      capGrad.addColorStop(1, '#6e3f02');
+      ctx.fillStyle = capGrad;
+      ctx.beginPath();
+      safeEllipse(0, -bandH * 0.9, bandRx * 0.86, h * 0.46, 0, Math.PI, Math.PI * 2);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 王冠奥側の内壁リング
+    ctx.fillStyle = '#855606';
+    ctx.beginPath();
+    safeEllipse(0, -bandH, bandRx * 0.96, ellipseRy * 1.15, 0, Math.PI, Math.PI * 2);
+    ctx.lineTo(bandRx, 0);
+    safeEllipse(0, 0, bandRx, ellipseRy, 0, 0, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+
+    // 王冠内部の濃縮カラーオーラ粒
+    const innerMoteCount = absorbedPalettes.length * 3;
+    for (let m = 0; m < innerMoteCount; m++) {
+      const pal = absorbedPalettes[m % absorbedPalettes.length];
+      const ang = globalTime * (1.6 + (m % 3) * 0.4) + m * 1.7;
+      const mx = Math.cos(ang) * bandRx * 0.68;
+      const my = -bandH - h * (0.16 + ((m * 19) % 45) / 100) + Math.sin(ang * 1.3) * 3;
+      ctx.fillStyle = mixRgbStr(pal.rgb, [255, 244, 188], 0.42, 0.85);
+      ctx.beginPath();
+      safeArc(mx, my, Math.max(1.5, w * 0.022));
+      ctx.fill();
+    }
+
+    // 尖塔（3尖塔 -> 5尖塔 -> 7尖塔）
+    const spires = spec.spires;
+    const spireTips = [];
+    for (let i = 0; i < spires; i++) {
+      const u = spires === 1 ? 0 : (i / (spires - 1)) * 2 - 1;
+      const tipX = u * halfW;
+      const heightRatio = 1.0 - Math.pow(Math.abs(u), 1.55) * 0.21;
+      const tipY = -h * heightRatio;
+      spireTips.push({ x: tipX, y: tipY, u });
+    }
+
+    const goldGrad = safeLinearGrad(-halfW, -h, halfW, 0);
+    goldGrad.addColorStop(0, '#ffd96e');
+    goldGrad.addColorStop(0.24, '#fff7c4');
+    goldGrad.addColorStop(0.50, '#f0b31e');
+    goldGrad.addColorStop(0.78, '#ffe280');
+    goldGrad.addColorStop(1, '#ad7106');
+
+    ctx.beginPath();
+    ctx.moveTo(-bandRx, 0);
+    ctx.lineTo(spireTips[0].x, spireTips[0].y);
+    for (let i = 0; i < spires - 1; i++) {
+      const pA = spireTips[i];
+      const pB = spireTips[i + 1];
+      const valleyX = lerp(pA.x, pB.x, 0.5) * 0.90;
+      const valleyY = -bandH - (h - bandH) * 0.26;
+      ctx.quadraticCurveTo(lerp(pA.x, valleyX, 0.65), lerp(pA.y, valleyY, 0.85), valleyX, valleyY);
+      ctx.quadraticCurveTo(lerp(valleyX, pB.x, 0.35), lerp(valleyY, pB.y, 0.15), pB.x, pB.y);
+    }
+    ctx.lineTo(bandRx, 0);
+    safeEllipse(0, 0, bandRx, ellipseRy, 0, 0, Math.PI);
+    ctx.closePath();
+
+    ctx.fillStyle = goldGrad;
+    ctx.fill();
+    ctx.strokeStyle = '#fff5c4';
+    ctx.lineWidth = Math.max(1.1, w * 0.017);
+    ctx.stroke();
+
+    // 台座装飾バンド（宝石を大きく嵌め込む重厚な黄金フレーム）
+    const bandGrad = safeLinearGrad(-bandRx, 0, bandRx, 0);
+    bandGrad.addColorStop(0, '#b57706');
+    bandGrad.addColorStop(0.28, '#ffe896');
+    bandGrad.addColorStop(0.50, '#fff9d8');
+    bandGrad.addColorStop(0.74, '#f0b31e');
+    bandGrad.addColorStop(1, '#996004');
+
+    ctx.beginPath();
+    safeEllipse(0, -bandH, bandRx * 1.01, ellipseRy * 0.86, 0, 0, Math.PI);
+    ctx.lineTo(-bandRx, 0);
+    safeEllipse(0, 0, bandRx, ellipseRy, 0, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fillStyle = bandGrad;
+    ctx.fill();
+    ctx.strokeStyle = '#fff4be';
+    ctx.lineWidth = Math.max(1.1, w * 0.015);
+    ctx.stroke();
+
+    // 装飾ゴールドトリムリング
+    if (spec.rings >= 1) {
+      const upperTrimY = -bandH;
+      ctx.strokeStyle = '#fff6c8';
+      ctx.lineWidth = Math.max(1.5, w * 0.022);
+      ctx.beginPath();
+      safeEllipse(0, upperTrimY, bandRx * 1.01, ellipseRy * 0.86, 0, 0.03 * Math.PI, 0.97 * Math.PI);
+      ctx.stroke();
+    }
+    if (spec.rings >= 2) {
+      const midRingY = -bandH - (h - bandH) * 0.35;
+      const midRx = halfW * 0.92;
+      ctx.strokeStyle = '#fff2b0';
+      ctx.lineWidth = Math.max(2.2, w * 0.026);
+      ctx.beginPath();
+      safeEllipse(0, midRingY, midRx, ellipseRy * 0.95, 0, 0.06 * Math.PI, 0.94 * Math.PI);
+      ctx.stroke();
+    }
+
+    // 尖塔先端の大粒ゴールドパール＆残り1個でのセンター頂点オーブ装飾
+    const pearlR = Math.max(2.4, w * 0.038);
+    spireTips.forEach((tp, idx) => {
+      const isCenter = idx === Math.floor(spires / 2);
+      const pr = isCenter ? pearlR * 1.32 : pearlR;
+      const pGrad = safeRadialGrad(tp.x - pr * 0.3, tp.y - pr * 0.3, pr * 0.1, tp.x, tp.y, pr);
+      pGrad.addColorStop(0, '#ffffff');
+      pGrad.addColorStop(0.45, '#fff0a8');
+      pGrad.addColorStop(1, '#c9880c');
+      ctx.fillStyle = pGrad;
+      ctx.beginPath();
+      safeArc(tp.x, tp.y, pr);
+      ctx.fill();
+
+      if (stage === 1 && isCenter) {
+        // 大王冠の頂点に輝く黄金の十字フィニアル
+        ctx.strokeStyle = '#fff8d4';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(tp.x, tp.y - pr - 11);
+        ctx.lineTo(tp.x, tp.y - pr + 1);
+        ctx.moveTo(tp.x - 5.5, tp.y - pr - 6);
+        ctx.lineTo(tp.x + 5.5, tp.y - pr - 6);
+        ctx.stroke();
+        drawCrispSparkle(tp.x, tp.y - pr - 6, 7.5, 0.85);
+      }
+    });
+
+    // 壊した星の色の宝石を大きく嵌め込む（残り1個では壊した4色すべての大粒ファセット宝石が豪華に並ぶ）
+    const gemCount = Math.min(5 - stage, absorbedPalettes.length);
+    if (gemCount > 0) {
+      const gemR = spec.gemR;
+      for (let g = 0; g < gemCount; g++) {
+        const pal = absorbedPalettes[g];
+        const gu = gemCount === 1 ? 0 : ((g / (gemCount - 1)) * 2 - 1) * 0.70;
+        const gx = gu * bandRx;
+        const gy = -bandH * 0.48 + Math.cos(gu * 1.15) * (ellipseRy * 0.44);
+
+        // 宝石の重厚な黄金ベゼル台座
+        const bezelGrad = safeRadialGrad(gx - gemR * 0.3, gy - gemR * 0.3, 1, gx, gy, gemR + 2.8);
+        bezelGrad.addColorStop(0, '#fff4b8');
+        bezelGrad.addColorStop(0.6, '#d49210');
+        bezelGrad.addColorStop(1, '#784a02');
+        ctx.fillStyle = bezelGrad;
+        ctx.beginPath();
+        safeEllipse(gx, gy, gemR * 1.14 + 2.2, gemR * 1.24 + 2.2);
+        ctx.fill();
+
+        // 宝石周囲の発光ハロー
+        const jGlow = safeRadialGrad(gx, gy, gemR * 0.3, gx, gy, gemR * 2.1);
+        jGlow.addColorStop(0, mixRgbStr(pal.lightRgb, [255, 255, 255], 0.3, 0.42));
+        jGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = jGlow;
+        ctx.beginPath();
+        safeArc(gx, gy, gemR * 2.1);
+        ctx.fill();
+
+        // 大粒オクタゴン・ブリリアントカット宝石本体
+        const gGrad = safeRadialGrad(gx - gemR * 0.32, gy - gemR * 0.36, 0.5, gx, gy, gemR * 1.25);
+        gGrad.addColorStop(0, '#ffffff');
+        gGrad.addColorStop(0.28, pal.bright);
+        gGrad.addColorStop(0.68, pal.mid);
+        gGrad.addColorStop(1, pal.core);
+        ctx.fillStyle = gGrad;
+
+        const rx = gemR * 1.02;
+        const ry = gemR * 1.16;
+        ctx.beginPath();
+        ctx.moveTo(gx - rx * 0.46, gy - ry);
+        ctx.lineTo(gx + rx * 0.46, gy - ry);
+        ctx.lineTo(gx + rx, gy - ry * 0.42);
+        ctx.lineTo(gx + rx, gy + ry * 0.42);
+        ctx.lineTo(gx + rx * 0.46, gy + ry);
+        ctx.lineTo(gx - rx * 0.46, gy + ry);
+        ctx.lineTo(gx - rx, gy + ry * 0.42);
+        ctx.lineTo(gx - rx, gy - ry * 0.42);
+        ctx.closePath();
+        ctx.fill();
+
+        // 宝石内部のテーブルカット反射面
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
+        ctx.beginPath();
+        ctx.moveTo(gx - rx * 0.34, gy - ry * 0.62);
+        ctx.lineTo(gx + rx * 0.34, gy - ry * 0.62);
+        ctx.lineTo(gx + rx * 0.56, gy - ry * 0.12);
+        ctx.lineTo(gx - rx * 0.56, gy - ry * 0.12);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = '#fff6d0';
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+
+        drawCrispSparkle(gx - gemR * 0.28, gy - gemR * 0.36, gemR * 0.76, stage === 1 ? 0.92 : 0.75);
+      }
+
+      // 残り1個の大王冠では上段アーチ部分にも4色のサブジュエルが煌めく
+      if (stage === 1 && gemCount === 4) {
+        for (let g = 0; g < 4; g++) {
+          const pal = absorbedPalettes[g];
+          const valleyIdx = g + 1;
+          const pA = spireTips[valleyIdx];
+          const pB = spireTips[valleyIdx + 1];
+          const sx = lerp(pA.x, pB.x, 0.5) * 0.92;
+          const sy = -bandH - (h - bandH) * 0.35;
+          const sr = 4.6;
+
+          ctx.fillStyle = '#855204';
+          ctx.beginPath();
+          safeArc(sx, sy, sr + 1.3);
+          ctx.fill();
+
+          const sg = safeRadialGrad(sx - 1.2, sy - 1.2, 0.3, sx, sy, sr);
+          sg.addColorStop(0, '#ffffff');
+          sg.addColorStop(0.4, pal.bright);
+          sg.addColorStop(1, pal.core);
+          ctx.fillStyle = sg;
+          ctx.beginPath();
+          safeArc(sx, sy, sr);
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 7. 床の横幅いっぱいに飛び散り、割るたびに別の色が前の破片の上に重なって散らかる結晶片とガラス粉の描画
+  function drawScatteredShardsAndDust() {
+    if (shards.length === 0 && glitterDust.length === 0) return;
+
+    const loseSparkleT = allBroken ? clamp((afterLossTime - 1.5) / 3.5, 0, 1) : 0;
+    const sparkleAlive = 1 - loseSparkleT;
+
+    // 割った順番 (breakOrder 昇順) を最優先でソートすることで、後から割った別の色の破片と粉が必ず前の色の上に重なる
+    const orderedDust = glitterDust.slice().sort((a, b) => {
+      if (a.settled !== b.settled) return a.settled ? -1 : 1;
+      if (a.breakOrder !== b.breakOrder) return a.breakOrder - b.breakOrder;
+      return a.y - b.y;
+    });
+
+    const orderedShards = shards.slice().sort((a, b) => {
+      if (a.settled !== b.settled) return a.settled ? -1 : 1;
+      if (a.breakOrder !== b.breakOrder) return a.breakOrder - b.breakOrder;
+      return a.targetGroundY - b.targetGroundY;
+    });
+
+    // 各色レイヤー (breakOrder = 0..4) ごとにガラス粉と立体破片を順番に重ねて描画し、リアルな多色積層を作る
+    for (let layer = 0; layer <= brokenCount; layer++) {
+      // (A) この色レイヤーの定着済み細かいガラス粉
+      for (const gd of orderedDust) {
+        if (!gd.settled || gd.breakOrder !== layer) continue;
+        drawSingleDustGrain(gd, loseSparkleT, sparkleAlive);
+      }
+
+      // (B) この色レイヤーの定着済み立体クリスタル破片
+      for (const sh of orderedShards) {
+        if (!sh.settled || sh.breakOrder !== layer) continue;
+        drawSingleCrystalShard(sh, loseSparkleT, sparkleAlive);
+      }
+    }
+
+    // (C) 現在空中で飛散中のガラス粉と結晶破片を最前面に描画
+    for (const gd of orderedDust) {
+      if (gd.settled) continue;
+      drawSingleDustGrain(gd, loseSparkleT, sparkleAlive);
+    }
+    for (const sh of orderedShards) {
+      if (sh.settled) continue;
+      drawSingleCrystalShard(sh, loseSparkleT, sparkleAlive);
+    }
+  }
+
+  function drawSingleDustGrain(gd, loseSparkleT, sparkleAlive) {
+    const twinkle = sparkleAlive > 0.01
+      ? (0.62 + 0.38 * Math.sin(globalTime * 6.8 + gd.phase)) * sparkleAlive
+      : 0;
+
+    const brightRgb = [
+      Math.round(lerp(gd.palette.rgb[0], 255, 0.50)),
+      Math.round(lerp(gd.palette.rgb[1], 250, 0.50)),
+      Math.round(lerp(gd.palette.rgb[2], 235, 0.50))
+    ];
+    const matteDustRgb = gd.palette.matteRgb;
+
+    ctx.fillStyle = mixRgbStr(
+      brightRgb,
+      matteDustRgb,
+      loseSparkleT * 0.65,
+      lerp(0.68 + twinkle * 0.30, 0.80, loseSparkleT)
+    );
+
+    if (gd.isDiamond && gd.r > 1.35) {
+      ctx.beginPath();
+      ctx.moveTo(gd.x, gd.y - gd.r * 1.3);
+      ctx.lineTo(gd.x + gd.r * 1.1, gd.y);
+      ctx.lineTo(gd.x, gd.y + gd.r * 1.3);
+      ctx.lineTo(gd.x - gd.r * 1.1, gd.y);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      safeArc(gd.x, gd.y, gd.r);
+      ctx.fill();
+    }
+  }
+
+  function drawSingleCrystalShard(sh, loseSparkleT, sparkleAlive) {
+    let jx = 0;
+    let jy = 0;
+    if (sh.jiggleTimer > 0) {
+      const ju = sh.jiggleTimer / 0.22;
+      const osc = Math.sin((1 - ju) * Math.PI * 5) * ju;
+      jx = sh.jiggleAmpX * osc;
+      jy = sh.jiggleAmpY * osc;
+    }
+
+    const pal = sh.palette;
+    const cosA = Math.cos(sh.rot);
+    const sinA = Math.sin(sh.rot);
+    const wPts = sh.pts.map(p => ({
+      x: p.x * cosA - p.y * sinA,
+      y: p.x * sinA + p.y * cosA
+    }));
+    const extY = sh.thick;
+
+    ctx.save();
+    ctx.translate(sh.x + jx, sh.y + jy);
+
+    // 定着した結晶片の足元の小さなソフト接地影＋色透過
+    if (sh.settled) {
+      const shRx = sh.diam * 0.56;
+      const shRy = sh.diam * 0.24 + 2;
+      const sGrad = safeRadialGrad(1, extY * 0.85, 1, 1, extY * 0.85, shRx);
+      sGrad.addColorStop(0, mixRgbStr([8, 10, 18], pal.deepRgb, 0.32, loseSparkleT > 0.5 ? 0.24 : 0.40));
+      sGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = sGrad;
+      ctx.beginPath();
+      safeEllipse(1, extY * 0.85, shRx, shRy);
+      ctx.fill();
+    }
+
+    // (a) 3D結晶破片の側面厚みベベル面
+    const sideColA = mixRgbStr(pal.deepRgb, pal.matteRgb, 0.16 + loseSparkleT * 0.42, 0.96);
+    const sideColB = mixRgbStr(pal.rgb, pal.matteRgb, 0.20 + loseSparkleT * 0.42, 0.96);
+    for (let i = 0; i < wPts.length; i++) {
+      const ni = (i + 1) % wPts.length;
+      const p0 = wPts[i];
+      const p1 = wPts[ni];
+      if (p0.y > -sh.diam * 0.16 || p1.y > -sh.diam * 0.16 || (p1.x < p0.x)) {
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.lineTo(p1.x, p1.y + extY);
+        ctx.lineTo(p0.x, p0.y + extY);
+        ctx.closePath();
+        ctx.fillStyle = (i % 2 === 0) ? sideColA : sideColB;
+        ctx.fill();
+      }
+    }
+
+    // (b) 結晶破片の上面カット面（黒ずまない鮮やかなクリスタルグラデーション）
+    ctx.beginPath();
+    wPts.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.closePath();
+
+    const shR = Math.max(5, sh.diam * 0.56);
+    const topGrad = safeRadialGrad(-shR * 0.30, -shR * 0.30, 0.8, 0, 0, shR);
+    topGrad.addColorStop(0, mixRgbStr(pal.lightRgb, [255, 255, 255], 0.46 * (1 - loseSparkleT * 0.45), 0.97));
+    topGrad.addColorStop(0.54, mixRgbStr(pal.rgb, pal.matteRgb, loseSparkleT * 0.46, 0.95));
+    topGrad.addColorStop(1, mixRgbStr(pal.deepRgb, pal.matteRgb, 0.14 + loseSparkleT * 0.46, 0.95));
+    ctx.fillStyle = topGrad;
+    ctx.fill();
+
+    // (c) 内部ファセット屈折ハイライト
+    if (wPts.length >= 3) {
+      ctx.beginPath();
+      ctx.moveTo(-wPts[0].x * 0.14, -wPts[0].y * 0.14);
+      ctx.lineTo(wPts[0].x, wPts[0].y);
+      ctx.lineTo(wPts[1].x, wPts[1].y);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(255, 255, 255, ${(0.30 + 0.24 * sparkleAlive).toFixed(3)})`;
+      ctx.fill();
+
+      if (wPts.length >= 4) {
+        ctx.beginPath();
+        ctx.moveTo(-wPts[0].x * 0.14, -wPts[0].y * 0.14);
+        ctx.lineTo(wPts[2].x, wPts[2].y);
+        ctx.lineTo(wPts[3].x, wPts[3].y);
+        ctx.closePath();
+        ctx.fillStyle = mixRgbStr(pal.lightRgb, [255, 255, 255], 0.52, 0.22 + 0.16 * sparkleAlive);
+        ctx.fill();
+      }
+
+      // 受光側の2辺のみにシャープなガラス断面ハイライト
+      ctx.strokeStyle = mixRgbStr(pal.lightRgb, [255, 255, 255], 0.72, 0.48 + 0.32 * sparkleAlive);
+      ctx.lineWidth = sh.diam >= 26 ? 1.25 : 0.95;
+      ctx.beginPath();
+      ctx.moveTo(wPts[wPts.length - 1].x, wPts[wPts.length - 1].y);
+      ctx.lineTo(wPts[0].x, wPts[0].y);
+      ctx.lineTo(wPts[1].x, wPts[1].y);
+      ctx.stroke();
+    }
+
+    if (sparkleAlive > 0.02) {
+      const tw = Math.sin(globalTime * 4.2 + sh.glintSeed);
+      if (tw > 0.78 && sh.diam >= 17) {
+        const spA = ((tw - 0.78) / 0.22) * 0.85 * sparkleAlive;
+        drawCrispSparkle(wPts[0].x * 0.52, wPts[0].y * 0.52, sh.diam * 0.22, spA);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 8. カラーオーブ・共鳴光粒・オーラ粉・王冠消滅微粒子の描画
+  function drawEphemeralEffects() {
+    for (const m of resonanceMotes) {
+      let mx, my;
+      const u = clamp(m.t, 0, 1);
+      if (m.mode === 'pair') {
+        const yA = m.from.baseY - STAR_FOOT_OFFSET * m.from.scale;
+        const yB = m.to.baseY - STAR_FOOT_OFFSET * m.to.scale;
+        mx = lerp(m.from.x, m.to.x, u);
+        my = lerp(yA, yB, u) + Math.sin(u * Math.PI) * m.arcH;
+      } else {
+        const st = m.star;
+        const starCY = st.baseY - STAR_FOOT_OFFSET * st.scale;
+        const starTopY = st.baseY - (STAR_FOOT_OFFSET + STAR_RADIUS) * st.scale;
+        const crownCY = starTopY - 8 - st.crownH * 0.48;
+        const y0 = m.upward ? starCY - 12 : crownCY;
+        const y1 = m.upward ? crownCY : starCY - 12;
+        mx = st.x + m.offsetX * (1 - Math.abs(u - 0.5)) + Math.sin(u * Math.PI) * m.arcX;
+        my = lerp(y0, y1, u);
+      }
+      const alpha = Math.sin(u * Math.PI) * 0.88;
+      ctx.fillStyle = mixRgbStr(m.rgb, [255, 255, 255], 0.45, alpha);
+      ctx.beginPath();
+      safeArc(mx, my, m.r);
+      ctx.fill();
+    }
+
+    for (const a of auraMotes) {
+      const u = clamp(a.age / a.life, 0, 1);
+      const alpha = Math.sin(u * Math.PI) * 0.82;
+      ctx.fillStyle = `rgba(255, 236, 158, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      safeArc(a.x, a.y, a.r * (1 - u * 0.35));
+      ctx.fill();
+    }
+
+    for (const orb of colorOrbs) {
+      if (orb.trail.length >= 2) {
+        for (let k = 1; k < orb.trail.length; k++) {
+          const tu = k / orb.trail.length;
+          ctx.strokeStyle = mixRgbStr(orb.palette.rgb, [255, 245, 200], 0.35, tu * 0.52);
+          ctx.lineWidth = Math.max(0.6, orb.r * 1.35 * tu);
+          ctx.beginPath();
+          ctx.moveTo(orb.trail[k - 1].x, orb.trail[k - 1].y);
+          ctx.lineTo(orb.trail[k].x, orb.trail[k].y);
+          ctx.stroke();
+        }
+      }
+
+      const outerR = Math.max(2.2, orb.r * 2.2);
+      const oGrad = safeRadialGrad(orb.x, orb.y, 0.4, orb.x, orb.y, outerR);
+      oGrad.addColorStop(0, '#ffffff');
+      oGrad.addColorStop(0.38, orb.palette.bright);
+      oGrad.addColorStop(0.75, mixRgbStr(orb.palette.rgb, [255, 215, 100], 0.3, 0.58));
+      oGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = oGrad;
+      ctx.beginPath();
+      safeArc(orb.x, orb.y, outerR);
+      ctx.fill();
+    }
+
+    for (const p of crownDissolve) {
+      const u = clamp(p.age / p.duration, 0, 1);
+      const alpha = Math.pow(1 - u, 1.45) * 0.92;
+      ctx.fillStyle = `rgba(${p.tint[0]}, ${p.tint[1]}, ${p.tint[2]}, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      safeArc(p.x, p.y, p.r);
+      ctx.fill();
+    }
+  }
+
+  // ============================================================
+  // メインレンダリング＆アニメーションループ
+  // ============================================================
+  function render() {
+    ctx.save();
+    try {
+      ctx.scale(view.dpr, view.dpr);
+      ctx.translate(view.offsetX, view.offsetY);
+      ctx.scale(view.scale, view.scale);
+
+      const idleP2 = !allBroken ? clamp((idleTime - 3.0) / 1.4, 0, 1) : 0;
+      const idleP3 = !allBroken ? clamp((idleTime - 8.0) / 1.5, 0, 1) : 0;
+
+      drawRoomBackdrop();
+      drawSoftSpotlightBeamsAndDust();
+      drawCeilingSpotlights();
+      drawGlossyDisplayShelf();
+      drawScatteredShardsAndDust();
+
+      const activeStars = getUnbrokenStars().slice().sort((a, b) => a.baseY - b.baseY);
+      for (const st of activeStars) {
+        drawCrystalStar(st, idleP2, idleP3);
+        drawGoldenCrown(st, idleP3);
+      }
+
+      drawEphemeralEffects();
+    } finally {
+      ctx.restore();
+    }
+  }
+
+  let lastTimestamp = performance.now();
+  function frame(now) {
+    requestAnimationFrame(frame);
+    const rawDt = (now - lastTimestamp) / 1000;
+    lastTimestamp = now;
+    const dt = Math.max(0, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 0));
+
+    update(dt);
+    render();
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
