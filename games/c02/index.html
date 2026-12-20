@@ -1,0 +1,3067 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>カレーを ねかせる ふとん</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #ecd7b4;
+    touch-action: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 横画面向け論理座標
+  const LW = 1200, LH = 840;
+  let viewScale = 1, viewOffsetX = 0, viewOffsetY = 0, dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth, vh = window.innerHeight;
+    canvas.width = Math.max(1, Math.floor(vw * dpr));
+    canvas.height = Math.max(1, Math.floor(vh * dpr));
+    viewScale = Math.min(vw / LW, vh / LH);
+    viewOffsetX = (vw - LW * viewScale) * 0.5;
+    viewOffsetY = (vh - LH * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // 滑らかな不定形閉曲線パス（ドロッとしたカレールー用）
+  function traceOrganicBlobPath(c, cx, cy, rx, ry, lobes) {
+    const n = lobes.length;
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const rad = lobes[i];
+      pts.push({
+        x: cx + Math.cos(a) * rx * rad,
+        y: cy + Math.sin(a) * ry * rad
+      });
+    }
+    c.beginPath();
+    const firstMidX = (pts[n - 1].x + pts[0].x) * 0.5;
+    const firstMidY = (pts[n - 1].y + pts[0].y) * 0.5;
+    c.moveTo(firstMidX, firstMidY);
+    for (let i = 0; i < n; i++) {
+      const next = pts[(i + 1) % n];
+      const midX = (pts[i].x + next.x) * 0.5;
+      const midY = (pts[i].y + next.y) * 0.5;
+      c.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    }
+    c.closePath();
+  }
+
+  function makeLobes(count, seed, variance = 0.22) {
+    const arr = [];
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2;
+      const v = 1
+        + variance * 0.65 * Math.sin(a * 2 + seed)
+        + variance * 0.5 * Math.cos(a * 3 - seed * 1.7)
+        + variance * 0.3 * Math.sin(a * 5 + seed * 2.3);
+      arr.push(v);
+    }
+    return arr;
+  }
+
+  // ==================== Web Audio 効果音シンセ ====================
+  const SFX = {
+    ctx: null,
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          try { this.ctx = new AC(); } catch (e) { this.ctx = null; }
+        }
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    },
+    scoop() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(210, t);
+      o.frequency.exponentialRampToValueAtTime(350, t + 0.14);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.17);
+    },
+    pour() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      // ドロッと濃厚なルーが落ちる低めの音
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(240, t);
+      o.frequency.exponentialRampToValueAtTime(76, t + 0.32);
+      g.gain.setValueAtTime(0.18, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.35);
+    },
+    tabAppear() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(390, t);
+      o.frequency.exponentialRampToValueAtTime(640, t + 0.13);
+      g.gain.setValueAtTime(0.09, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.16);
+    },
+    cover(closing) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const len = Math.floor(this.ctx.sampleRate * 0.24);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.setValueAtTime(closing ? 330 : 500, t);
+      f.Q.value = 1.1;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      src.connect(f); f.connect(g); g.connect(this.ctx.destination);
+      src.start(t);
+    },
+    slap(power = 1) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const p = Math.min(1.9, Math.max(0.6, power));
+      // ふかふか布団を叩くボフッ音
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(125 * p, t);
+      o.frequency.exponentialRampToValueAtTime(38, t + 0.19);
+      g.gain.setValueAtTime(0.25 * Math.min(1.3, p), t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.21);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.22);
+
+      // ニュルッ・グチュッというルーの川伸び音
+      const o2 = this.ctx.createOscillator(), g2 = this.ctx.createGain();
+      o2.type = 'triangle';
+      o2.frequency.setValueAtTime(190, t + 0.02);
+      o2.frequency.exponentialRampToValueAtTime(310, t + 0.16);
+      g2.gain.setValueAtTime(0.08, t + 0.02);
+      g2.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      o2.connect(g2); g2.connect(this.ctx.destination);
+      o2.start(t + 0.02); o2.stop(t + 0.19);
+    },
+    pop() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(260, t);
+      o.frequency.exponentialRampToValueAtTime(790, t + 0.1);
+      g.gain.setValueAtTime(0.16, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.13);
+    },
+    chainHit() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(320, t);
+      o.frequency.exponentialRampToValueAtTime(140, t + 0.12);
+      g.gain.setValueAtTime(0.12, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.14);
+    },
+    plateBounce(strength = 1) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(560 + (1 - strength) * 140, t);
+      o.frequency.exponentialRampToValueAtTime(740, t + 0.07);
+      g.gain.setValueAtTime(0.1 * strength, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.09);
+    },
+    swap() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      [440, 554, 659].forEach((freq, idx) => {
+        const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+        o.type = 'sine';
+        o.frequency.setValueAtTime(freq, t + idx * 0.06);
+        g.gain.setValueAtTime(0.09, t + idx * 0.06);
+        g.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.06 + 0.22);
+        o.connect(g); g.connect(this.ctx.destination);
+        o.start(t + idx * 0.06); o.stop(t + idx * 0.06 + 0.23);
+      });
+    },
+    bubble() {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime;
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = 'sine';
+      const base = 300 + Math.random() * 160;
+      o.frequency.setValueAtTime(base, t);
+      o.frequency.exponentialRampToValueAtTime(base * 1.4, t + 0.06);
+      g.gain.setValueAtTime(0.022, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+      o.connect(g); g.connect(this.ctx.destination);
+      o.start(t); o.stop(t + 0.08);
+    }
+  };
+
+  // ==================== Lyria 4 BGM モジュール（既存SFX非改変・追加のみ） ====================
+  const BGM = (() => {
+    const SRC_URL = 'bgm_main.mp3';
+    const BASE_GAIN = 0.35;
+    const LOOP_START = 0.0;
+    const TARGET_LOOP_END = 88.45;
+
+    const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    let mode = isHttp ? 'webaudio' : 'media';
+    let rawBufferPromise = null;
+    let decodedBuffer = null;
+    let bufferSource = null;
+    let bgmGainNode = null;
+    let audioEl = null;
+
+    let started = false;
+    let starting = false;
+    let fadeIn = 0;
+    let duckRatio = 1.0;
+    const activeDucks = [];
+    let mediaSeamFade = 1.0;
+
+    function ensureMediaElement() {
+      if (audioEl) return audioEl;
+      try {
+        audioEl = new Audio(SRC_URL);
+        audioEl.preload = 'auto';
+        audioEl.loop = true;
+        audioEl.volume = 0;
+      } catch (e) {
+        audioEl = null;
+      }
+      return audioEl;
+    }
+
+    if (mode === 'webaudio') {
+      rawBufferPromise = fetch(SRC_URL)
+        .then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('status ' + r.status))))
+        .catch(() => {
+          mode = 'media';
+          ensureMediaElement();
+          return null;
+        });
+    } else {
+      ensureMediaElement();
+    }
+
+    function prepareLoopBuffer(buf) {
+      const sr = buf.sampleRate;
+      const loopEnd = buf.duration >= 89.0 ? TARGET_LOOP_END : buf.duration;
+      const endSample = Math.min(buf.length, Math.floor(loopEnd * sr));
+      const fadeInSamples = Math.min(endSample, Math.floor(0.012 * sr));
+      const fadeOutSamples = Math.min(endSample, Math.floor(0.035 * sr));
+
+      for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+        const data = buf.getChannelData(ch);
+        for (let i = 0; i < fadeInSamples; i++) {
+          data[i] *= (i / fadeInSamples);
+        }
+        for (let i = 0; i < fadeOutSamples; i++) {
+          const idx = endSample - 1 - i;
+          if (idx >= 0) data[idx] *= (i / fadeOutSamples);
+        }
+      }
+      return loopEnd;
+    }
+
+    function startWebAudioBuffer(buf) {
+      if (!SFX.ctx || bufferSource) return;
+      const loopEnd = prepareLoopBuffer(buf);
+      bgmGainNode = SFX.ctx.createGain();
+      bgmGainNode.gain.setValueAtTime(0.0001, SFX.ctx.currentTime);
+      bgmGainNode.connect(SFX.ctx.destination);
+
+      const src = SFX.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      src.loopStart = LOOP_START;
+      src.loopEnd = loopEnd;
+      src.connect(bgmGainNode);
+      src.start(0, LOOP_START);
+      bufferSource = src;
+      started = true;
+      starting = false;
+    }
+
+    function startMediaFallback() {
+      const el = ensureMediaElement();
+      if (!el) { starting = false; return; }
+      if (!el.paused && started) { starting = false; return; }
+      el.volume = Math.max(0, Math.min(1, BASE_GAIN * Math.max(0.02, fadeIn) * duckRatio));
+      const p = el.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          started = true;
+          starting = false;
+        }).catch(() => {
+          starting = false;
+        });
+      } else {
+        started = true;
+        starting = false;
+      }
+    }
+
+    function unlockAndStart() {
+      if (SFX.ctx && SFX.ctx.state === 'suspended') {
+        SFX.ctx.resume().catch(() => {});
+      }
+      if (started) {
+        if (mode === 'media' && audioEl && audioEl.paused) {
+          audioEl.play().catch(() => {});
+        }
+        return;
+      }
+      if (starting) return;
+      starting = true;
+
+      if (mode === 'webaudio' && SFX.ctx) {
+        if (decodedBuffer) {
+          startWebAudioBuffer(decodedBuffer);
+          return;
+        }
+        const p = rawBufferPromise || fetch(SRC_URL).then(r => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+        p.then(ab => {
+          if (!ab || !SFX.ctx) {
+            mode = 'media';
+            startMediaFallback();
+            return null;
+          }
+          return new Promise((resolve, reject) => {
+            let settled = false;
+            const ok = (b) => { if (!settled) { settled = true; resolve(b); } };
+            const ng = (err) => { if (!settled) { settled = true; reject(err); } };
+            try {
+              const ret = SFX.ctx.decodeAudioData(ab.slice(0), ok, ng);
+              if (ret && typeof ret.then === 'function') ret.then(ok, ng);
+            } catch (err) {
+              ng(err);
+            }
+          });
+        }).then(buf => {
+          if (buf) {
+            decodedBuffer = buf;
+            startWebAudioBuffer(buf);
+          }
+        }).catch(() => {
+          mode = 'media';
+          startMediaFallback();
+        });
+      } else {
+        mode = 'media';
+        startMediaFallback();
+      }
+    }
+
+    function duck(ratio, holdSec) {
+      if (activeDucks.length < 24) {
+        activeDucks.push({ ratio, remain: holdSec });
+      } else {
+        let minIdx = 0;
+        for (let i = 1; i < activeDucks.length; i++) {
+          if (activeDucks[i].remain < activeDucks[minIdx].remain) minIdx = i;
+        }
+        activeDucks[minIdx].ratio = Math.min(activeDucks[minIdx].ratio, ratio);
+        activeDucks[minIdx].remain = Math.max(activeDucks[minIdx].remain, holdSec);
+      }
+    }
+
+    function update(dt) {
+      let targetRatio = 1.0;
+      for (let i = activeDucks.length - 1; i >= 0; i--) {
+        activeDucks[i].remain -= dt;
+        if (activeDucks[i].remain <= 0) {
+          activeDucks.splice(i, 1);
+        } else if (activeDucks[i].ratio < targetRatio) {
+          targetRatio = activeDucks[i].ratio;
+        }
+      }
+
+      const tau = targetRatio < duckRatio ? 0.028 : 0.24;
+      duckRatio += (targetRatio - duckRatio) * (1 - Math.exp(-dt / tau));
+
+      if (!started) return;
+
+      if (fadeIn < 1) {
+        fadeIn = Math.min(1, fadeIn + dt / 0.6);
+      }
+
+      const targetGain = BASE_GAIN * fadeIn * duckRatio;
+
+      if (mode === 'webaudio' && bgmGainNode && SFX.ctx) {
+        bgmGainNode.gain.setTargetAtTime(Math.max(0.0001, targetGain), SFX.ctx.currentTime, 0.015);
+      } else if (mode === 'media' && audioEl && !audioEl.paused) {
+        const dur = audioEl.duration;
+        const loopEnd = (dur && isFinite(dur) && dur >= 89.0) ? TARGET_LOOP_END : (dur || 90.216);
+        const ct = audioEl.currentTime;
+        if (loopEnd > 2 && ct >= loopEnd - 0.16) {
+          mediaSeamFade = Math.max(0.05, (loopEnd - ct) / 0.16);
+          if (ct >= loopEnd - 0.02) {
+            try { audioEl.currentTime = LOOP_START; } catch (e) {}
+          }
+        } else {
+          mediaSeamFade = Math.min(1, mediaSeamFade + dt / 0.14);
+        }
+        audioEl.volume = Math.max(0, Math.min(1, targetGain * mediaSeamFade));
+      }
+    }
+
+    return { unlockAndStart, duck, update };
+  })();
+
+  // 既存SFXを一切改変せず初回タップBGM再生と効果音連動ダッキングを非破壊フック
+  (() => {
+    const origInit = SFX.init.bind(SFX);
+    SFX.init = function() {
+      origInit();
+      BGM.unlockAndStart();
+    };
+
+    const duckSpecs = {
+      scoop:       [0.55, 0.15],
+      pour:        [0.42, 0.30],
+      tabAppear:   [0.52, 0.16],
+      cover:       [0.48, 0.22],
+      slap:        [0.40, 0.20],
+      pop:         [0.48, 0.14],
+      chainHit:    [0.50, 0.14],
+      plateBounce: [0.58, 0.10],
+      swap:        [0.38, 0.36],
+      bubble:      [0.86, 0.07]
+    };
+
+    Object.keys(duckSpecs).forEach((key) => {
+      if (typeof SFX[key] === 'function') {
+        const origFn = SFX[key].bind(SFX);
+        const [ratio, hold] = duckSpecs[key];
+        SFX[key] = function(...args) {
+          origFn(...args);
+          if (SFX.ctx) BGM.duck(ratio, hold);
+        };
+      }
+    });
+
+    window.addEventListener('pointerdown', () => {
+      if (!SFX.ctx) SFX.init();
+      else BGM.unlockAndStart();
+    }, { passive: true });
+    window.addEventListener('pointerup', () => BGM.unlockAndStart(), { passive: true });
+    window.addEventListener('touchend', () => BGM.unlockAndStart(), { passive: true });
+  })();
+
+  // ==================== レイアウト定数 ====================
+  // 上部の物干しエリアは高さを半分(約72px)に圧縮し、中央の敷布団を2.5割拡大！
+  const FX = 48, FY = 90, FW = 824, FH = 508;
+  // 4列×3行のふっくらキルティング谷間ライン（縁から縁まで繋がり、川の通り道になる）
+  const COLS = 4, ROWS = 3;
+  const CELL_W = FW / COLS; // 206px
+  const CELL_H = FH / ROWS; // 169.3px
+  const VX = [CELL_W, CELL_W * 2, CELL_W * 3]; // 縦の谷間3本
+  const HY = [CELL_H, CELL_H * 2];             // 横の谷間2本
+
+  // 敷布団の左側に乗った干したての白い枕（ローカル座標）
+  const PILLOW = { x: 30, y: 136, w: 138, h: 236 };
+
+  // 右側の大きなカレー鍋と木製まな板トレイ上の具材ボタン（下部の白いカレー皿と明確に差別化）
+  const POT = { x: 1044, y: 196, r: 118 };
+  const TRAYS = [
+    { type: 0, x: 978,  y: 392, w: 102, h: 66 }, // ジャガイモ
+    { type: 1, x: 1106, y: 392, w: 102, h: 66 }, // ニンジン
+    { type: 2, x: 978,  y: 472, w: 102, h: 66 }, // お肉
+    { type: 3, x: 1106, y: 472, w: 102, h: 66 }, // タマネギ
+    { type: 4, x: 1042, y: 552, w: 122, h: 66 }  // ブロッコリー
+  ];
+
+  // 下部の5枚の「白いカレー皿（ご飯の山つき）」具材受け皿（各最大30個まで山盛り）
+  const PLATES = [];
+  for (let i = 0; i < 5; i++) {
+    PLATES.push({
+      type: i,
+      x: 132 + i * 234,
+      y: 748,
+      rx: 108,
+      ry: 64,
+      rouxAmt: 0.15,
+      bounceTilt: 0
+    });
+  }
+  const MAX_PER_TYPE = 30;
+
+  // ==================== オフスクリーンレイヤー ====================
+  function makeLayer(w, h) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return { canvas: c, ctx: c.getContext('2d') };
+  }
+  const shikiLayer = makeLayer(FW, FH);       // 敷布団の2層カレー染み＆溝の川
+  const pillowLayer = makeLayer(PILLOW.w, PILLOW.h); // 白い枕についたカレー染み
+  const kakeInnerLayer = makeLayer(FW, FH);   // 上布団裏面の転写おそろい模様
+  const kakeOuterLayer = makeLayer(FW, FH);   // 上布団表面の手のひら凹み＆滲み出し
+  const floorLayer = makeLayer(LW, LH);       // 床の連鎖カレー染み
+
+  // 上部の圧縮された洗濯物干しエリア：白い布団6枚（5枚以上必須）
+  const hangingFutons = [];
+  for (let i = 0; i < 6; i++) {
+    const w = 104, h = 50;
+    hangingFutons.push({
+      x: 52 + i * 136,
+      y: 16,
+      w, h,
+      dirty: false,
+      hitStains: 0,
+      swingPhase: i * 1.1,
+      swingBoost: 0,
+      layer: makeLayer(w, h)
+    });
+  }
+
+  // ==================== ゲーム状態 ====================
+  let time = 0;
+  let curryLoad = 0;       // 乗ったカレー量（1.0以上で角のつまみが出現して揺れる）
+  let tabRevealed = false; // 角のつまみ出現フラグ
+  let tabPopAnim = 0;      // 角のつまみポップアップ演出 (0..1)
+
+  let scoopCount = 0;      // 段階1: 3回盛ると染みが広がり布団が黄色く染まり始める
+  let slapCount = 0;       // 段階2: 20回超で具材が次々弾け飛び布団が膨らむ
+  let ejectedTotal = 0;    // 段階3: 10個飛び出すとパンパンに膨らんで跳ねる
+  let stainAccum = 0;      // 染み蓄積量（多いほど次の塊や川が広がりやすくなる）
+  let stage = 0;           // 0..4
+  let poolAmount = 0;      // 段階4: 床のカレー池サイズ (0..1)
+  let lastSlapTime = -10;
+
+  // 上布団のかぶさり率: 0.0(かぶせる前・全開) 〜 1.0(敷布団を完全に覆う)
+  let cover = 0.0;
+  let coverTarget = 0.0;
+  let draggingCover = false;
+  let coverDragStartX = 0, coverDragStartVal = 0, coverMoved = false;
+
+  // 布団全体の押し潰れ＆ボヨンと戻る変形スプリング
+  let futonInflate = 0;
+  let squash = 0;          // 正で縦潰れ・横広がり、負で縦伸び
+  let squashVel = 0;
+  let localHitX = FW * 0.5, localHitY = FH * 0.5, localHitAmp = 0;
+  let futonHopY = 0, futonHopVel = 0;
+  let swapAnim = 0;
+
+  // お玉＆具材ドラッグ
+  const ladle = {
+    homeX: POT.x - 18, homeY: POT.y - 16,
+    x: POT.x - 18, y: POT.y - 16,
+    loaded: false, items: [],
+    dragging: false, pointerId: null,
+    dripTimer: 0, autoFly: null,
+    dragStartX: 0, dragStartY: 0, moved: false
+  };
+  let dragIng = null;
+
+  // 動的エフェクト・オブジェクト配列
+  let curryBlobs = [];     // 1〜2マスを覆う不定形ドロッと2層カレー塊＋立体具材
+  let seamRivers = [];     // 縫い目の溝に沿ってニュルッと伸びる茶色いカレーの川
+  let palmPresses = [];    // 上布団を叩いたときの手のひらサイズ凹み＆滲み出しアニメ
+  let edgeBursts = [];     // 川が縁に届いて具材が弾け飛ぶ瞬間のぷくっ＆しぶき演出
+  let sideDrips = [];      // 布団の厚み側面を垂れる濃厚カレー筋
+  let splatDrops = [];     // とろみのあるカレー飛沫（叩くたび16〜24個）
+  let flyingIngs = [];     // 放物線を描いて弾け飛び、連鎖し、下のカレー皿で跳ねる具材
+  let potBubbles = [];     // 鍋のぐつぐつ泡
+  let potSteams = [];      // 鍋とおたまから立ち上る湯気
+  let sunMotes = [];       // 斜めに差す太陽光の光帯の中を舞う光の粒
+  let poolFloaters = [];   // 段階4: 床のカレー池に浮かぶ具材
+
+  // 太陽光の光粒の初期化
+  for (let i = 0; i < 22; i++) {
+    sunMotes.push({
+      x: Math.random() * 900,
+      y: Math.random() * 620,
+      r: 1.8 + Math.random() * 3.2,
+      vx: 6 + Math.random() * 10,
+      vy: -4 + Math.random() * 8,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+
+  // 下部の白いカレー皿（ご飯の山つき）5皿に積もる具材コレクション配列
+  const platePiles = [[], [], [], [], []];
+
+  // カレー皿の右半分〜ご飯の山の横へ立体的に山盛りになる座標計算（最大30個）
+  function getPlateSlotPos(type, index) {
+    const pl = PLATES[type];
+    const rowCounts = [7, 7, 6, 5, 5]; // 合計30個
+    let rem = index, row = 0;
+    while (row < rowCounts.length && rem >= rowCounts[row]) {
+      rem -= rowCounts[row];
+      row++;
+    }
+    const cols = rowCounts[Math.min(row, rowCounts.length - 1)];
+    const spreadX = 18;
+    const baseX = pl.x + 22; // 左側が白いご飯の山、右側がルーと具材の山！
+    const baseY = pl.y + 18;
+    const ox = (rem - (cols - 1) * 0.5) * spreadX + ((index * 13) % 5 - 2);
+    const oy = -row * 13 + Math.sin(rem * 1.4) * 3;
+    return { x: baseX + ox, y: baseY + oy };
+  }
+
+  // ==================== 2層構造カレールー描画（黄土色の滲み＋濃茶ルー＋白い油ハイライト） ====================
+  function drawTwoLayerCurryMass(c, x, y, rx, ry, lobes, strength = 1, oilSeed = 1, showOil = true) {
+    const srx = Math.max(4, rx), sry = Math.max(4, ry);
+    const st = Math.min(1.35, Math.max(0.25, strength));
+    c.save();
+
+    // 第1層（外周）：半透明の黄土色が布の繊維へじわ〜っと滲む層
+    const outerRx = srx * 1.32, outerRy = sry * 1.32;
+    const maxOuter = Math.max(outerRx, outerRy);
+    traceOrganicBlobPath(c, x, y, outerRx, outerRy, lobes);
+    const gSeep = c.createRadialGradient(x, y, maxOuter * 0.25, x, y, maxOuter * 1.08);
+    gSeep.addColorStop(0, `rgba(196, 136, 16, ${Math.min(0.75, 0.58 * st)})`);
+    gSeep.addColorStop(0.62, `rgba(214, 156, 26, ${Math.min(0.62, 0.46 * st)})`);
+    gSeep.addColorStop(0.88, `rgba(226, 174, 42, ${Math.min(0.32, 0.22 * st)})`);
+    gSeep.addColorStop(1, 'rgba(232, 184, 52, 0)');
+    c.fillStyle = gSeep;
+    c.fill();
+
+    // ルー本体のわずかな立体厚み影
+    traceOrganicBlobPath(c, x + 2, y + 3.5, srx, sry, lobes);
+    c.fillStyle = `rgba(48, 18, 2, ${Math.min(0.45, 0.28 * st)})`;
+    c.fill();
+
+    // 第2層（中心）：ドロッとした濃厚な茶色カレールー本体
+    const maxCore = Math.max(srx, sry);
+    traceOrganicBlobPath(c, x, y, srx, sry, lobes);
+    const gCore = c.createRadialGradient(x - srx * 0.2, y - sry * 0.2, maxCore * 0.08, x, y, maxCore * 1.05);
+    gCore.addColorStop(0, `rgba(124, 56, 10, ${Math.min(0.98, 0.92 * st)})`);
+    gCore.addColorStop(0.55, `rgba(98, 42, 6, ${Math.min(0.98, 0.94 * st)})`);
+    gCore.addColorStop(1, `rgba(74, 30, 4, ${Math.min(0.96, 0.90 * st)})`);
+    c.fillStyle = gCore;
+    c.fill();
+
+    // 白い油・ツヤのハイライト（ドロッとした液体感の決め手）
+    if (showOil && srx > 14) {
+      c.save();
+      c.clip(); // ルー本体の内側に収める
+      c.strokeStyle = `rgba(255, 250, 236, ${Math.min(0.82, 0.66 * st)})`;
+      c.lineWidth = Math.max(2.5, Math.min(8, srx * 0.075));
+      c.lineCap = 'round';
+      c.beginPath();
+      const a1 = -2.35 + Math.sin(oilSeed) * 0.25;
+      const a2 = -1.15 + Math.cos(oilSeed) * 0.25;
+      c.ellipse(x - srx * 0.06, y - sry * 0.06, srx * 0.58, sry * 0.54, 0, a1, a2);
+      c.stroke();
+
+      // 小さな白い油玉グロス
+      c.fillStyle = `rgba(255, 252, 242, ${Math.min(0.85, 0.72 * st)})`;
+      c.beginPath();
+      c.ellipse(
+        x + Math.cos(a2 + 0.32) * srx * 0.56,
+        y + Math.sin(a2 + 0.32) * sry * 0.52,
+        Math.max(2.2, srx * 0.065),
+        Math.max(1.6, sry * 0.045),
+        0.5, 0, Math.PI * 2
+      );
+      c.fill();
+      c.restore();
+    }
+
+    c.restore();
+  }
+
+  // ==================== 5種類の具材のゴロゴロ立体描画 ====================
+  // 0:ジャガイモ, 1:ニンジン, 2:お肉, 3:タマネギ, 4:ブロッコリー
+  function drawIngredient(c, type, x, y, r, rot = 0, curryCoat = 0.4) {
+    const s = Math.max(4, r);
+    c.save();
+    c.translate(x, y);
+    c.rotate(rot);
+
+    // 立体落ち影（塊や皿の上にぷっくり乗っている立体感）
+    c.fillStyle = 'rgba(36, 14, 2, 0.34)';
+    c.beginPath();
+    c.ellipse(2.5, s * 0.32, s * 0.96, s * 0.68, 0, 0, Math.PI * 2);
+    c.fill();
+
+    if (type === 0) {
+      // ゴロゴロジャガイモ
+      const g = c.createRadialGradient(-s * 0.3, -s * 0.32, s * 0.1, 0, 0, s * 1.12);
+      g.addColorStop(0, '#fff4b8');
+      g.addColorStop(0.55, '#f0c252');
+      g.addColorStop(1, '#b67f1d');
+      c.fillStyle = g;
+      c.beginPath();
+      c.moveTo(-s * 0.92, -s * 0.14);
+      c.bezierCurveTo(-s * 0.96, -s * 0.86, s * 0.26, -s * 0.96, s * 0.86, -s * 0.44);
+      c.bezierCurveTo(s * 1.08, 0.12, s * 0.82, s * 0.84, 0, s * 0.84);
+      c.bezierCurveTo(-s * 0.78, s * 0.84, -s * 0.95, s * 0.35, -s * 0.92, -s * 0.14);
+      c.closePath();
+      c.fill();
+      c.strokeStyle = '#87580e';
+      c.lineWidth = 2;
+      c.stroke();
+      c.fillStyle = '#996615';
+      [[-0.3, -0.14], [0.28, 0.18], [0.08, -0.36]].forEach(([px, py]) => {
+        c.beginPath(); c.arc(s * px, s * py, Math.max(1.5, s * 0.085), 0, Math.PI * 2); c.fill();
+      });
+    } else if (type === 1) {
+      // 乱切りニンジン
+      const g = c.createRadialGradient(-s * 0.26, -s * 0.3, s * 0.1, 0, 0, s * 1.08);
+      g.addColorStop(0, '#ffb070');
+      g.addColorStop(0.48, '#f56318');
+      g.addColorStop(1, '#b33603');
+      c.fillStyle = g;
+      c.beginPath();
+      c.moveTo(-s * 0.78, -s * 0.5);
+      c.quadraticCurveTo(0, -s * 0.94, s * 0.86, -s * 0.34);
+      c.quadraticCurveTo(s * 0.96, s * 0.46, s * 0.22, s * 0.86);
+      c.quadraticCurveTo(-s * 0.74, s * 0.78, -s * 0.86, 0.05);
+      c.closePath();
+      c.fill();
+      c.strokeStyle = '#882600';
+      c.lineWidth = 2;
+      c.stroke();
+      c.strokeStyle = 'rgba(255, 216, 170, 0.72)';
+      c.lineWidth = Math.max(1.5, s * 0.1);
+      c.beginPath(); c.ellipse(s * 0.06, 0, s * 0.35, s * 0.25, 0.2, 0, Math.PI * 2); c.stroke();
+    } else if (type === 2) {
+      // ゴロッと角切りビーフ
+      const g = c.createLinearGradient(-s, -s, s, s);
+      g.addColorStop(0, '#a65028');
+      g.addColorStop(0.5, '#6e2c10');
+      g.addColorStop(1, '#421604');
+      c.fillStyle = g;
+      roundRectPath(c, -s * 0.88, -s * 0.75, s * 1.76, s * 1.5, s * 0.36);
+      c.fill();
+      c.strokeStyle = '#300e01';
+      c.lineWidth = 2;
+      c.stroke();
+      c.strokeStyle = 'rgba(246, 210, 178, 0.68)';
+      c.lineWidth = Math.max(1.8, s * 0.12);
+      c.lineCap = 'round';
+      c.beginPath();
+      c.moveTo(-s * 0.52, -s * 0.18);
+      c.quadraticCurveTo(0, s * 0.1, s * 0.52, -s * 0.26);
+      c.stroke();
+    } else if (type === 3) {
+      // くし切りタマネギ
+      const g = c.createRadialGradient(-s * 0.18, -s * 0.22, s * 0.1, 0, 0, s * 1.06);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.68, '#f5ecd4');
+      g.addColorStop(1, '#c8b183');
+      c.fillStyle = g;
+      c.beginPath();
+      c.moveTo(-s * 0.88, s * 0.28);
+      c.quadraticCurveTo(-s * 0.08, -s * 1.06, s * 0.88, s * 0.24);
+      c.quadraticCurveTo(0, s * 0.92, -s * 0.88, s * 0.28);
+      c.closePath();
+      c.fill();
+      c.strokeStyle = '#a28352';
+      c.lineWidth = 2;
+      c.stroke();
+      c.strokeStyle = 'rgba(170, 132, 92, 0.65)';
+      c.lineWidth = 1.6;
+      [-0.24, 0.08].forEach(off => {
+        c.beginPath();
+        c.moveTo(-s * 0.55, s * (0.22 + off * 0.3));
+        c.quadraticCurveTo(0, -s * (0.48 - off * 0.7), s * 0.55, s * (0.2 + off * 0.3));
+        c.stroke();
+      });
+    } else {
+      // 緑のブロッコリー
+      c.fillStyle = '#8ac942';
+      c.strokeStyle = '#487a16';
+      c.lineWidth = 2;
+      roundRectPath(c, -s * 0.32, -s * 0.05, s * 0.64, s * 0.88, s * 0.22);
+      c.fill(); c.stroke();
+      const florets = [
+        [-0.52, -0.1, 0.44, '#2d8538'],
+        [0.52, -0.08, 0.44, '#2d8538'],
+        [-0.28, -0.44, 0.46, '#399e46'],
+        [0.28, -0.44, 0.46, '#399e46'],
+        [0, -0.22, 0.5, '#4cb855']
+      ];
+      florets.forEach(([fx, fy, fr, col]) => {
+        c.fillStyle = col;
+        c.beginPath(); c.arc(s * fx, s * fy, s * fr, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#1e6126';
+        c.lineWidth = 1.6;
+        c.stroke();
+      });
+    }
+
+    // 下半分に絡んだ濃厚カレールーの艶コーティング
+    if (curryCoat > 0.05) {
+      c.fillStyle = `rgba(98, 42, 6, ${Math.min(0.88, curryCoat * 0.85)})`;
+      c.beginPath();
+      c.ellipse(s * 0.06, s * 0.34, s * 0.74, s * 0.38, 0.1, 0, Math.PI * 2);
+      c.fill();
+    }
+    // ぷっくり立体白ハイライト
+    c.fillStyle = 'rgba(255, 255, 255, 0.68)';
+    c.beginPath();
+    c.ellipse(-s * 0.28, -s * 0.34, s * 0.26, s * 0.13, -0.42, 0, Math.PI * 2);
+    c.fill();
+
+    c.restore();
+  }
+
+  // ==================== 敷布団・枕・上布団への染み定着ヘルパー ====================
+  function stampTwoLayerOnFuton(lx, ly, rx, ry, lobes, strength = 1, mirrorToTop = false) {
+    const boost = 1 + Math.min(0.45, stainAccum * 0.002);
+    const frx = rx * boost, fry = ry * boost;
+    const oilSeed = lx * 0.03 + ly * 0.02;
+
+    drawTwoLayerCurryMass(shikiLayer.ctx, lx, ly, frx, fry, lobes, strength, oilSeed, frx > 24);
+    stainAccum += (frx + fry) * 0.025 * strength;
+
+    // 枕の上に重なっていたら白い枕にも2層染みが付く
+    if (lx + frx > PILLOW.x && lx - frx < PILLOW.x + PILLOW.w &&
+        ly + fry > PILLOW.y && ly - fry < PILLOW.y + PILLOW.h) {
+      drawTwoLayerCurryMass(
+        pillowLayer.ctx,
+        lx - PILLOW.x, ly - PILLOW.y,
+        frx * 0.92, fry * 0.92, lobes, strength, oilSeed, frx > 26
+      );
+    }
+
+    if (mirrorToTop) {
+      drawTwoLayerCurryMass(kakeInnerLayer.ctx, lx, ly, frx * 0.96, fry * 0.96, lobes, strength * 0.95, oilSeed, frx > 24);
+    }
+
+    if (ly + fry > FH - 26 && sideDrips.length < 36 && Math.random() < 0.55) {
+      const dx = Math.max(40, Math.min(FW - 40, lx + (Math.random() - 0.5) * 40));
+      sideDrips.push({ x: dx, len: 6, maxLen: 18 + Math.random() * 20, w: 10 + Math.random() * 10 });
+    }
+  }
+
+  // ==================== 段階更新チェック ====================
+  function checkStages() {
+    if (!tabRevealed && curryLoad >= 0.95) {
+      tabRevealed = true;
+      tabPopAnim = 0.01;
+      SFX.tabAppear();
+    }
+    if (stage < 1 && scoopCount >= 3) {
+      stage = 1;
+    }
+    if (stage < 2 && slapCount > 20) {
+      stage = 2;
+    }
+    if (stage < 3 && ejectedTotal >= 10) {
+      stage = 3;
+    }
+    if (stage >= 3 && (slapCount >= 30 || ejectedTotal >= 16)) {
+      if (stage < 4) {
+        stage = 4;
+        for (let i = 0; i < 5; i++) {
+          poolFloaters.push({
+            type: i % 5,
+            ang: (i / 5) * Math.PI * 2,
+            dist: 0.22 + Math.random() * 0.48,
+            rot: Math.random() * Math.PI * 2,
+            bob: Math.random() * Math.PI * 2
+          });
+        }
+      }
+    }
+    futonInflate = stage >= 3 ? 1.0 : (stage >= 2 ? 0.58 : Math.min(0.24, scoopCount * 0.05));
+  }
+
+  // ==================== おたま1杯で1〜2マスを覆うドロッとした塊を盛る ====================
+  function pourCurryMassAt(worldX, worldY, itemsList, sizeScale = 1.0) {
+    const lx = Math.max(76, Math.min(FW - 76, worldX - FX));
+    const ly = Math.max(72, Math.min(FH - 72, worldY - FY));
+    const foldX = FX + FW * cover;
+    const onTopCover = cover > 0.25 && worldX < foldX - 10;
+
+    SFX.pour();
+    scoopCount++;
+    curryLoad += sizeScale;
+
+    // 布団全体がボテッと重みで少し沈んで戻る
+    squashVel += 2.6 * sizeScale;
+    localHitX = lx; localHitY = ly; localHitAmp = 14 * sizeScale;
+
+    // 1マス(206×169px)の1〜2マス分をしっかり覆う大きな不定形サイズ！
+    const boost = 1 + Math.min(0.32, stainAccum * 0.0018);
+    const targetRx = (116 + Math.random() * 26) * sizeScale * boost;
+    const targetRy = (92 + Math.random() * 22) * sizeScale * boost;
+    const seed = Math.random() * 10;
+    const lobes = makeLobes(12, seed, 0.24);
+
+    if (onTopCover) {
+      // かぶせた上布団の上に直接盛った場合も大きく2層で広がる
+      drawTwoLayerCurryMass(kakeOuterLayer.ctx, lx, ly, targetRx * 0.92, targetRy * 0.92, lobes, 1.05, seed, true);
+      stampTwoLayerOnFuton(lx, ly, targetRx * 0.55, targetRy * 0.55, lobes, 0.65, true);
+    } else {
+      // 下地への初期2層染み込み
+      stampTwoLayerOnFuton(lx, ly, targetRx * 0.88, targetRy * 0.88, lobes, 0.95, false);
+
+      // 塊の上に立体的に乗るゴロゴロ具材（2〜3個）
+      let blobItems;
+      if (itemsList && itemsList.length > 0) {
+        blobItems = itemsList.map((it, idx) => ({
+          type: it.type,
+          ox: it.ox !== undefined ? it.ox : (idx - 0.8) * 32,
+          oy: it.oy !== undefined ? it.oy : ((idx % 2) - 0.5) * 24,
+          rot: it.rot !== undefined ? it.rot : Math.random() * Math.PI * 2,
+          r: 23 + (idx % 2) * 3
+        }));
+      } else {
+        blobItems = [
+          { type: 0, ox: -28, oy: -10, rot: 0.3, r: 25 },
+          { type: 1, ox: 26, oy: 12, rot: -0.5, r: 23 },
+          { type: 2, ox: 2, oy: -22, rot: 0.8, r: 24 }
+        ];
+      }
+
+      curryBlobs.push({
+        x: lx, y: ly,
+        rx: targetRx * 0.38,
+        ry: targetRy * 0.38,
+        targetRx, targetRy,
+        lobes,
+        seed,
+        thick: 1.0,
+        items: blobItems
+      });
+      if (curryBlobs.length > 20) curryBlobs.shift();
+    }
+
+    // とろみのある大きめ雫しぶき
+    spawnCurryDrops(FX + lx, FY + ly, 7, 0.65);
+    checkStages();
+  }
+
+  // ==================== 縫い目の溝に沿ってニュルッと伸びるカレーの川 ====================
+  // 川の帯セグメントをオフスクリーンに定着させる（2層＋白い油ツヤ）
+  function bakeRiverSegment(c, x1, y1, x2, y2, w) {
+    c.save();
+    c.lineCap = 'round';
+    // 外側の半透明黄土色滲み帯
+    c.strokeStyle = 'rgba(208, 150, 22, 0.42)';
+    c.lineWidth = w * 1.72;
+    c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+    // 内側の濃厚な茶色カレー帯
+    c.strokeStyle = '#632a05';
+    c.lineWidth = w;
+    c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+    // 中央の白い油ハイライト筋
+    c.strokeStyle = 'rgba(255, 248, 232, 0.36)';
+    c.lineWidth = Math.max(2, w * 0.2);
+    c.beginPath();
+    c.moveTo(x1 - 1.5, y1 - 1.5);
+    c.lineTo(x2 - 1.5, y2 - 1.5);
+    c.stroke();
+    c.restore();
+  }
+
+  // 叩いた衝撃で既存の川をさらにニュルッと伸ばし、新たな溝の川も生み出す
+  function advanceOrSpawnSeamRivers(lx, ly, power, mirrorTop, carryTypeHint = null) {
+    const boost = 1 + Math.min(0.6, stainAccum * 0.0025);
+    const pushDist = (155 + Math.random() * 95) * power * boost;
+
+    // 1. すでに伸び途中の川があれば、叩くたびに先端がニュルッと縁へ向かって大きく前進する！
+    let advancedCount = 0;
+    for (const rv of seamRivers) {
+      if (!rv.ejected) {
+        rv.targetLen = Math.min(rv.maxLen + 12, rv.targetLen + pushDist * 0.92);
+        rv.w = Math.min(38, rv.w + 2.2);
+        if (mirrorTop) rv.mirrorTop = true;
+        advancedCount++;
+      }
+    }
+
+    // 2. 最も近い縦溝・横溝を見つけて新しい茶色い川をニュルッと走らせる
+    let nearVX = VX[0], minDX = 9999;
+    for (const vx of VX) {
+      const d = Math.abs(lx - vx);
+      if (d < minDX) { minDX = d; nearVX = vx; }
+    }
+    let nearHY = HY[0], minDY = 9999;
+    for (const hy of HY) {
+      const d = Math.abs(ly - hy);
+      if (d < minDY) { minDY = d; nearHY = hy; }
+    }
+
+    const spawnCount = advancedCount < 2 ? 3 : 2;
+    for (let i = 0; i < spawnCount; i++) {
+      const horiz = (i % 2 === 0 && minDY <= minDX + 55) || (i === 1 && minDY < 140);
+      const gx = horiz ? lx : nearVX;
+      const gy = horiz ? nearHY : ly;
+
+      // 塊/叩き位置から溝の入口までを太い2層ブリッジで滑らかに繋ぐ
+      bakeRiverSegment(shikiLayer.ctx, lx, ly, gx, gy, 22);
+      if (mirrorTop) bakeRiverSegment(kakeInnerLayer.ctx, lx, ly, gx, gy, 20);
+
+      // 近い側の布団の縁へ向かう方向を優先して選ぶ（縁に届いて弾け飛ぶ気持ちよさを確実に起こす！）
+      let dir;
+      if (horiz) {
+        const distLeft = gx, distRight = FW - gx;
+        dir = (i === 0) ? (distRight < distLeft ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+      } else {
+        const distTop = gy, distBot = FH - gy;
+        dir = (i === 0) ? (distBot <= distTop ? 1 : -1) : (Math.random() < 0.5 ? 1 : -1);
+      }
+
+      const maxLen = horiz
+        ? (dir > 0 ? FW - 8 - gx : gx - 8)
+        : (dir > 0 ? FH - 8 - gy : gy - 8);
+
+      if (maxLen < 18) continue;
+
+      const ingType = (carryTypeHint !== null && i === 0)
+        ? carryTypeHint
+        : Math.floor(Math.random() * 5);
+
+      seamRivers.push({
+        horiz,
+        sx: gx,
+        sy: gy,
+        dir,
+        currLen: 4,
+        bakedLen: 0,
+        targetLen: Math.min(maxLen + 8, pushDist * (0.85 + Math.random() * 0.45)),
+        maxLen,
+        speed: (260 + Math.random() * 110) * Math.min(1.5, 0.85 + power * 0.35),
+        w: 22 + Math.random() * 8,
+        mirrorTop,
+        ingType,
+        ejected: false,
+        seed: Math.random() * 10
+      });
+    }
+
+    if (seamRivers.length > 36) seamRivers.splice(0, seamRivers.length - 36);
+  }
+
+  // ==================== 川が縁に届いた瞬間の具材放物線弾け飛び＆受け皿バウンド ====================
+  function ejectIngredientFromEdge(edgeWX, edgeWY, outDirX, outDirY, hitPower, explicitType = null) {
+    const type = explicitType !== null ? explicitType : Math.floor(Math.random() * 5);
+    ejectedTotal++;
+    SFX.pop();
+    checkStages();
+
+    // 縁のぷくっ＆ポンッ弾けエフェクト
+    edgeBursts.push({
+      x: edgeWX, y: edgeWY,
+      dx: outDirX, dy: outDirY,
+      r: 10, maxR: 46, alpha: 1.0
+    });
+    spawnCurryDrops(edgeWX, edgeWY, 8, 0.8);
+
+    const plateSlot = getPlateSlotPos(type, Math.min(MAX_PER_TYPE - 1, platePiles[type].length));
+
+    // 約42%で別の場所（物干し布団・敷布団の白い場所・床）を叩いて連鎖染みを広げてから白いカレー皿へ！
+    // 約58%で布団の縁から直接大きな美しい放物線を描いて下の白いカレー皿に着地して跳ねる！
+    const roll = Math.random();
+    if (roll < 0.16 && hitPower >= 1.05) {
+      const cleanList = hangingFutons.filter(h => !h.dirty);
+      const pick = cleanList.length > 0
+        ? cleanList[Math.floor(Math.random() * cleanList.length)]
+        : hangingFutons[Math.floor(Math.random() * hangingFutons.length)];
+      const hIdx = hangingFutons.indexOf(pick);
+      flyingIngs.push({
+        type,
+        phase: 'toChain',
+        chainKind: 'hanging',
+        hangIdx: hIdx,
+        sx: edgeWX, sy: edgeWY,
+        x: edgeWX, y: edgeWY,
+        tx: pick.x + 22 + Math.random() * (pick.w - 44),
+        ty: pick.y + 14 + Math.random() * (pick.h - 28),
+        arcH: 130 + Math.random() * 50,
+        t: 0, dur: 0.54,
+        rot: Math.random() * 6,
+        vrot: (outDirX >= 0 ? 1 : -1) * (7 + Math.random() * 5),
+        bounceStep: 0
+      });
+    } else if (roll < 0.42) {
+      // 布団の離れた場所または床にバウンドして2層染みを連鎖で広げる
+      const toFloor = outDirY > 0.5 || Math.random() < 0.4;
+      const tx = toFloor
+        ? Math.max(48, Math.min(860, edgeWX + outDirX * 55 + (Math.random() - 0.5) * 140))
+        : FX + 80 + Math.random() * (FW - 160);
+      const ty = toFloor
+        ? FY + FH + 22 + Math.random() * 26
+        : FY + 70 + Math.random() * (FH - 140);
+      flyingIngs.push({
+        type,
+        phase: 'toChain',
+        chainKind: toFloor ? 'floor' : 'futon',
+        hangIdx: -1,
+        sx: edgeWX, sy: edgeWY,
+        x: edgeWX, y: edgeWY,
+        tx, ty,
+        arcH: 115 + Math.random() * 55,
+        t: 0, dur: 0.46,
+        rot: Math.random() * 6,
+        vrot: (Math.random() < 0.5 ? -1 : 1) * (7 + Math.random() * 5),
+        bounceStep: 0
+      });
+    } else {
+      // 布団の縁から直接大きな放物線を描いて下の白いカレー皿（ご飯の山つき）へ飛ぶ！
+      flyingIngs.push({
+        type,
+        phase: 'toPlate',
+        sx: edgeWX, sy: edgeWY,
+        x: edgeWX, y: edgeWY,
+        tx: plateSlot.x, ty: plateSlot.y,
+        arcH: 145 + Math.random() * 65,
+        t: 0, dur: 0.56,
+        rot: Math.random() * 6,
+        vrot: (outDirX >= 0 ? 1 : -1) * (8 + Math.random() * 5),
+        bounceStep: 0
+      });
+    }
+  }
+
+  function handleChainLanding(ing) {
+    SFX.chainHit();
+    const lobes = makeLobes(10, Math.random() * 10, 0.2);
+    spawnCurryDrops(ing.tx, ing.ty, 5, 0.55);
+
+    if (ing.chainKind === 'hanging' && ing.hangIdx >= 0) {
+      const hf = hangingFutons[ing.hangIdx];
+      drawTwoLayerCurryMass(hf.layer.ctx, ing.tx - hf.x, ing.ty - hf.y, 16, 13, lobes, 1.0, 1, false);
+      hf.hitStains++;
+      hf.swingBoost = 0.45;
+    } else if (ing.chainKind === 'futon') {
+      const lx = ing.tx - FX, ly = ing.ty - FY;
+      const foldX = FX + FW * cover;
+      const onCov = cover > 0.25 && ing.tx < foldX;
+      squashVel += 1.4;
+      if (onCov) {
+        drawTwoLayerCurryMass(kakeOuterLayer.ctx, lx, ly, 34, 28, lobes, 0.95, lx, false);
+      } else {
+        stampTwoLayerOnFuton(lx, ly, 42, 34, lobes, 0.95, false);
+      }
+    } else {
+      drawTwoLayerCurryMass(floorLayer.ctx, ing.tx, ing.ty, 28, 20, lobes, 0.9, ing.tx, false);
+    }
+
+    // 連鎖着弾の後、放物線を描いて自分の白いカレー皿へ飛ぶ
+    const slot = getPlateSlotPos(ing.type, Math.min(MAX_PER_TYPE - 1, platePiles[ing.type].length));
+    ing.phase = 'toPlate';
+    ing.sx = ing.tx; ing.sy = ing.ty;
+    ing.tx = slot.x; ing.ty = slot.y;
+    ing.arcH = 105;
+    ing.t = 0; ing.dur = 0.48;
+  }
+
+  // ==================== とろみのあるカレー飛沫（叩くたび15個以上） ====================
+  function spawnCurryDrops(wx, wy, count, power = 1) {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = (120 + Math.random() * 280) * power;
+      splatDrops.push({
+        x: wx + (Math.random() - 0.5) * 26,
+        y: wy + (Math.random() - 0.5) * 22,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - (95 + Math.random() * 165) * power,
+        g: 700,
+        r: 6.5 + Math.random() * 6.5, // 極小の点ではなく、とろみのある大きめカレー雫
+        life: 0.36 + Math.random() * 0.36,
+        age: 0,
+        seed: Math.random() * 8
+      });
+    }
+  }
+
+  function stampDropLanding(wx, wy, r, seed) {
+    const lobes = makeLobes(8, seed, 0.18);
+    // 物干し布団
+    for (const hf of hangingFutons) {
+      if (wx >= hf.x && wx <= hf.x + hf.w && wy >= hf.y && wy <= hf.y + hf.h) {
+        drawTwoLayerCurryMass(hf.layer.ctx, wx - hf.x, wy - hf.y, r * 0.9, r * 0.75, lobes, 0.9, seed, false);
+        hf.swingBoost = Math.min(0.35, hf.swingBoost + 0.08);
+        return;
+      }
+    }
+    // 敷布団・上布団
+    if (wx >= FX + 10 && wx <= FX + FW - 10 && wy >= FY + 10 && wy <= FY + FH - 10) {
+      const lx = wx - FX, ly = wy - FY;
+      const foldX = FX + FW * cover;
+      if (cover > 0.2 && wx < foldX) {
+        drawTwoLayerCurryMass(kakeOuterLayer.ctx, lx, ly, r * 1.15, r * 0.95, lobes, 0.78, seed, false);
+      } else {
+        stampTwoLayerOnFuton(lx, ly, r * 1.35, r * 1.1, lobes, 0.85, false);
+      }
+      return;
+    }
+    // 床（お皿や鍋以外の床面）
+    if (wy > 84 && wy < 655 && wx < 905) {
+      drawTwoLayerCurryMass(floorLayer.ctx, wx, wy, r * 1.25, r * 0.95, lobes, 0.82, seed, false);
+    }
+  }
+
+  // ==================== 上布団の手のひらサイズの凹みと滲み出し描画 ====================
+  function bakePalmDentAndSeep(lx, ly, power = 1) {
+    const c = kakeOuterLayer.ctx;
+    const pr = (58 + Math.random() * 14) * Math.min(1.25, 0.88 + power * 0.22);
+    const angle = (Math.random() - 0.5) * 0.5;
+    c.save();
+    c.translate(lx, ly);
+    c.rotate(angle);
+
+    // 1. 手のひらサイズのふかふか布凹み陰影
+    const dentG = c.createRadialGradient(0, 4, pr * 0.12, 0, 0, pr * 1.18);
+    dentG.addColorStop(0, 'rgba(154, 166, 184, 0.34)');
+    dentG.addColorStop(0.68, 'rgba(176, 186, 202, 0.18)');
+    dentG.addColorStop(0.9, 'rgba(255, 255, 255, 0.45)');
+    dentG.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    c.fillStyle = dentG;
+    c.beginPath();
+    c.ellipse(0, 0, pr * 1.08, pr * 0.92, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // 凹みの周りに寄る柔らかい布のシワ弧
+    c.strokeStyle = 'rgba(162, 174, 190, 0.32)';
+    c.lineWidth = 2.5;
+    c.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const a = -0.8 + i * 0.85;
+      c.beginPath();
+      c.arc(0, 0, pr * (0.94 + (i % 2) * 0.1), a, a + 0.52);
+      c.stroke();
+    }
+
+    // 2. カレーがある場合は裏からじわ〜っと2層（黄土色＋濃茶）で上布団へ滲み出す！
+    if (scoopCount > 0 || stainAccum > 5) {
+      const lobes = makeLobes(10, lx * 0.1 + ly * 0.07, 0.2);
+      drawTwoLayerCurryMass(c, 0, 0, pr * 0.58, pr * 0.48, lobes, 0.68 * Math.min(1.3, power), lx, power > 1.15);
+    }
+
+    c.restore();
+  }
+
+  // ==================== 布団を叩くアクション ====================
+  function slapFutonAt(wx, wy) {
+    const dtSlap = Math.max(0.05, time - lastSlapTime);
+    lastSlapTime = time;
+    const rapidBonus = dtSlap < 0.36 ? Math.min(0.8, (0.36 - dtSlap) * 2.4) : 0;
+    const hitPower = Math.min(1.85, 0.95 + rapidBonus + (curryBlobs.length > 0 ? 0.15 : 0));
+
+    slapCount++;
+    SFX.slap(hitPower);
+
+    // 布団全体がグシャッと押し潰れてボヨンと戻るバネ変形！
+    squashVel += 5.4 * hitPower;
+    const lx = Math.max(36, Math.min(FW - 36, wx - FX));
+    const ly = Math.max(36, Math.min(FH - 36, wy - FY));
+    localHitX = lx; localHitY = ly; localHitAmp = 24 * hitPower;
+
+    const foldX = FX + FW * cover;
+    const isCoveredHere = cover > 0.22 && wx < foldX;
+
+    // 必須物量：叩くたび15個以上（17〜25個）のカレールー飛沫が飛び散る
+    const dropCount = Math.floor(17 + hitPower * 5);
+    spawnCurryDrops(wx, wy, dropCount, hitPower);
+
+    // 上布団をかぶせて叩いたとき：手のひらサイズの凹みと滲み出しアニメ＆定着
+    if (isCoveredHere) {
+      palmPresses.push({ x: lx, y: ly, r: 64 * Math.min(1.2, hitPower), t: 0, dur: 0.42 });
+      bakePalmDentAndSeep(lx, ly, hitPower);
+    }
+
+    // 布団の上のドロッとしたカレー塊を押し潰して広げ、溝に沿って茶色い川をニュルッと伸ばす！
+    let usedBlob = false;
+    for (let i = curryBlobs.length - 1; i >= 0; i--) {
+      const b = curryBlobs[i];
+      const dist = Math.hypot(b.x - lx, b.y - ly);
+      if (dist < 240 * hitPower || isCoveredHere) {
+        usedBlob = true;
+        b.targetRx = Math.min(210, b.targetRx * 1.12);
+        b.targetRy = Math.min(170, b.targetRy * 1.12);
+        stampTwoLayerOnFuton(b.x, b.y, b.rx * 1.08, b.ry * 1.08, b.lobes, 0.95, isCoveredHere);
+
+        const carryType = b.items.length > 0 ? b.items[b.items.length - 1].type : null;
+        advanceOrSpawnSeamRivers(b.x, b.y, hitPower, isCoveredHere, carryType);
+
+        b.thick -= 0.26 * hitPower;
+        if (b.items.length > 0 && b.thick < 0.72) {
+          b.items.pop(); // 塊の具材が川に乗って縁へ向かう
+        }
+        if (b.thick <= 0.1 && b.items.length === 0) {
+          curryBlobs.splice(i, 1);
+        }
+      }
+    }
+
+    // 塊が潰れた後も、染みがある場所を叩けばさらに溝に沿って川がニュルッと伸びて上下おそろい模様が育つ
+    if (!usedBlob && (scoopCount > 0 || stainAccum > 5)) {
+      const lobes = makeLobes(10, time * 3, 0.22);
+      stampTwoLayerOnFuton(lx, ly, 62 * hitPower, 50 * hitPower, lobes, 0.85, isCoveredHere);
+      advanceOrSpawnSeamRivers(lx, ly, hitPower, isCoveredHere, null);
+    }
+
+    checkStages();
+
+    // 段階2以降（20回超）：叩くたびに川だけでなく一番近い縁からも追加で具材がポンポン放物線弾け飛び！
+    if (stage >= 2) {
+      const side = Math.floor(Math.random() * 4);
+      let ex = FX + VX[Math.floor(Math.random() * VX.length)], ey = FY + FH - 6, dx = 0, dy = 1;
+      if (side === 1) { ex = FX + FW - 6; ey = FY + HY[Math.floor(Math.random() * HY.length)]; dx = 1; dy = 0; }
+      else if (side === 2) { ex = FX + 6; ey = FY + HY[Math.floor(Math.random() * HY.length)]; dx = -1; dy = 0; }
+      else if (side === 3) { ex = FX + VX[Math.floor(Math.random() * VX.length)]; ey = FY + 6; dx = 0; dy = -1; }
+      ejectIngredientFromEdge(ex, ey, dx, dy, hitPower, null);
+    }
+
+    if (stage >= 3) {
+      futonHopVel = -185 * hitPower;
+    }
+    if (stage >= 4) {
+      poolAmount = Math.min(1, poolAmount + 0.085 * hitPower);
+    }
+  }
+
+  // ==================== 布団交換システム ====================
+  function canSwapFuton() {
+    return (scoopCount >= 3 && slapCount >= 5) || stainAccum > 55 || stage >= 2;
+  }
+
+  function swapWithHangingFuton(hangIndex) {
+    const hf = hangingFutons[hangIndex];
+    if (!hf) return;
+    SFX.swap();
+
+    const incomingBackup = makeLayer(hf.w, hf.h);
+    incomingBackup.ctx.drawImage(hf.layer.canvas, 0, 0);
+    const hadIncoming = hf.hitStains > 0 && !hf.dirty;
+
+    // 汚した布団の模様を物干し場の布団に焼き付けて溜める
+    hf.layer.ctx.clearRect(0, 0, hf.w, hf.h);
+    hf.layer.ctx.drawImage(shikiLayer.canvas, 0, 0, FW, FH, 0, 0, hf.w, hf.h);
+    hf.dirty = true;
+    hf.hitStains = 0;
+    hf.swingBoost = 0.55;
+
+    if (hangingFutons.filter(f => !f.dirty).length === 0) {
+      const refillIdx = (hangIndex + 1) % hangingFutons.length;
+      const rf = hangingFutons[refillIdx];
+      rf.layer.ctx.clearRect(0, 0, rf.w, rf.h);
+      rf.dirty = false;
+      rf.hitStains = 0;
+      rf.swingBoost = 0.4;
+    }
+
+    // 新しい干したて真っ白布団に交換！角のつまみも再び引っ込み、おたま誘導も復活可能
+    shikiLayer.ctx.clearRect(0, 0, FW, FH);
+    pillowLayer.ctx.clearRect(0, 0, PILLOW.w, PILLOW.h);
+    kakeInnerLayer.ctx.clearRect(0, 0, FW, FH);
+    kakeOuterLayer.ctx.clearRect(0, 0, FW, FH);
+    if (hadIncoming) {
+      shikiLayer.ctx.drawImage(incomingBackup.canvas, 0, 0, hf.w, hf.h, 0, 0, FW, FH);
+    }
+
+    curryBlobs = [];
+    seamRivers = [];
+    palmPresses = [];
+    sideDrips = [];
+    curryLoad = hadIncoming ? 0.4 : 0;
+    tabRevealed = false;
+    tabPopAnim = 0;
+    scoopCount = 0;
+    slapCount = 0;
+    ejectedTotal = 0;
+    stainAccum = hadIncoming ? 14 : 0;
+    stage = 0;
+    futonInflate = 0;
+    poolAmount = Math.max(0, poolAmount * 0.35);
+    cover = 0;
+    coverTarget = 0;
+    squashVel = 4.2;
+    swapAnim = 1.0;
+  }
+
+  // ==================== 入力ハンドリング ====================
+  function toLogical(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left - viewOffsetX) / viewScale,
+      y: (e.clientY - rect.top - viewOffsetY) / viewScale
+    };
+  }
+
+  // 布団の角のつまみ座標（カレーが一定量乗った瞬間に左上角〜折り返し上角に現れて揺れる）
+  function getCornerTabPos() {
+    const foldX = FX + FW * cover;
+    const tx = Math.max(FX + 16, Math.min(FX + FW - 12, foldX + (cover < 0.1 ? 14 : -6)));
+    const ty = FY + 24;
+    return { x: tx, y: ty };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    SFX.init();
+    const p = toLogical(e);
+
+    // 1. 上部の物干し布団タップ（交換または揺らす）
+    for (let i = 0; i < hangingFutons.length; i++) {
+      const hf = hangingFutons[i];
+      if (p.x >= hf.x - 8 && p.x <= hf.x + hf.w + 8 && p.y >= hf.y - 8 && p.y <= hf.y + hf.h + 10) {
+        if (canSwapFuton()) {
+          const idx = !hf.dirty ? i : hangingFutons.findIndex(f => !f.dirty);
+          if (idx >= 0) swapWithHangingFuton(idx);
+        } else {
+          hf.swingBoost = 0.45;
+          SFX.cover(false);
+        }
+        return;
+      }
+    }
+
+    // 2. お玉またはカレー大鍋のドラッグ開始
+    const distPot = Math.hypot(p.x - POT.x, p.y - POT.y);
+    const distLadle = Math.hypot(p.x - ladle.x, p.y - ladle.y);
+    if (distLadle < 80 || distPot < POT.r + 18) {
+      ladle.dragging = true;
+      ladle.pointerId = e.pointerId;
+      ladle.autoFly = null;
+      ladle.x = p.x;
+      ladle.y = p.y;
+      ladle.loaded = true;
+      const t1 = Math.floor(Math.random() * 5);
+      const t2 = (t1 + 1 + Math.floor(Math.random() * 4)) % 5;
+      const t3 = (t2 + 1 + Math.floor(Math.random() * 3)) % 5;
+      ladle.items = [
+        { type: t1, ox: -28, oy: -10, rot: Math.random() * 6 },
+        { type: t2, ox: 26, oy: 12, rot: Math.random() * 6 },
+        { type: t3, ox: 2, oy: -20, rot: Math.random() * 6 }
+      ];
+      ladle.dragStartX = p.x;
+      ladle.dragStartY = p.y;
+      ladle.moved = false;
+      SFX.scoop();
+      return;
+    }
+
+    // 3. 右側の木製トレイ上の5種類具材ボタン
+    for (const tr of TRAYS) {
+      if (p.x >= tr.x - tr.w * 0.5 - 8 && p.x <= tr.x + tr.w * 0.5 + 8 &&
+          p.y >= tr.y - tr.h * 0.5 - 8 && p.y <= tr.y + tr.h * 0.5 + 8) {
+        dragIng = {
+          type: tr.type,
+          x: p.x, y: p.y,
+          startX: p.x, startY: p.y,
+          moved: false,
+          pointerId: e.pointerId
+        };
+        SFX.scoop();
+        return;
+      }
+    }
+
+    // 4. 下部の白いカレー皿（ご飯の山つき）をタップすると具材が楽しく跳ねる
+    for (let i = 0; i < PLATES.length; i++) {
+      const pl = PLATES[i];
+      if (Math.hypot((p.x - pl.x) / pl.rx, (p.y - pl.y) / pl.ry) < 1.08) {
+        pl.bounceTilt = 1.0;
+        platePiles[i].forEach((it, idx) => {
+          it.vy = -(150 + (idx % 5) * 32);
+        });
+        SFX.plateBounce(0.9);
+        return;
+      }
+    }
+
+    // 5. 段階4の床カレー池タップ
+    if (stage >= 4 && poolAmount > 0.2 && p.y > FY + FH && p.y < 670 && p.x > FX && p.x < FX + FW) {
+      spawnCurryDrops(p.x, p.y, 16, 0.85);
+      SFX.slap(0.8);
+      return;
+    }
+
+    // 6. カレーが一定量乗って現れた「布団の角のつまみ」または折り返し縁のドラッグ（かぶせる・めくる）
+    if (tabRevealed) {
+      const tab = getCornerTabPos();
+      const nearCornerTab = Math.hypot(p.x - tab.x, p.y - tab.y) < 78;
+      const foldX = FX + FW * cover;
+      const onFoldEdge = cover > 0.06 && Math.abs(p.x - foldX) < 38 && p.y >= FY - 12 && p.y <= FY + FH + 12;
+      if (nearCornerTab || onFoldEdge) {
+        draggingCover = true;
+        coverDragStartX = p.x;
+        coverDragStartVal = cover;
+        coverMoved = false;
+        return;
+      }
+    }
+
+    // 7. 布団の上をタップ（バンバン叩く！）
+    if (p.x >= FX - 14 && p.x <= FX + FW + 14 && p.y >= FY - 14 && p.y <= FY + FH + 24) {
+      slapFutonAt(p.x, p.y);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    const p = toLogical(e);
+
+    if (ladle.dragging && ladle.pointerId === e.pointerId) {
+      ladle.x = p.x;
+      ladle.y = p.y;
+      if (Math.hypot(p.x - ladle.dragStartX, p.y - ladle.dragStartY) > 18) ladle.moved = true;
+
+      // お玉が布団の上を通ると2層のカレー雫がポタッと垂れる
+      if (ladle.loaded && p.x > FX + 45 && p.x < FX + FW - 45 && p.y > FY + 45 && p.y < FY + FH - 45) {
+        ladle.dripTimer -= 0.016;
+        if (ladle.dripTimer <= 0) {
+          ladle.dripTimer = 0.14;
+          const lx = p.x - FX, ly = p.y - FY;
+          const lobes = makeLobes(8, time * 5, 0.18);
+          if (cover > 0.22 && p.x < FX + FW * cover) {
+            drawTwoLayerCurryMass(kakeOuterLayer.ctx, lx, ly, 16, 13, lobes, 0.8, time, false);
+          } else {
+            stampTwoLayerOnFuton(lx, ly, 18, 15, lobes, 0.82, false);
+          }
+        }
+      }
+      return;
+    }
+
+    if (dragIng && dragIng.pointerId === e.pointerId) {
+      dragIng.x = p.x;
+      dragIng.y = p.y;
+      if (Math.hypot(p.x - dragIng.startX, p.y - dragIng.startY) > 16) dragIng.moved = true;
+      return;
+    }
+
+    if (draggingCover) {
+      const dx = p.x - coverDragStartX;
+      if (Math.abs(dx) > 14) coverMoved = true;
+      if (coverMoved) {
+        const next = Math.max(0.0, Math.min(1.0, coverDragStartVal + dx / FW));
+        cover = next;
+        coverTarget = next;
+      }
+    }
+  }, { passive: false });
+
+  function finishPointer(e) {
+    const p = toLogical(e);
+
+    if (ladle.dragging && ladle.pointerId === e.pointerId) {
+      ladle.dragging = false;
+      if (ladle.loaded && p.x >= FX - 25 && p.x <= FX + FW + 25 && p.y >= FY - 25 && p.y <= FY + FH + 30) {
+        pourCurryMassAt(p.x, p.y, ladle.items, 1.05);
+        ladle.loaded = false;
+        ladle.items = [];
+      } else if (!ladle.moved) {
+        // 鍋をワンタップしただけでも布団へお玉が飛んでいってドロッと1〜2マス分盛ってくれるアシスト
+        const tx = FX + 170 + Math.random() * (FW - 320);
+        const ty = FY + 125 + Math.random() * (FH - 250);
+        ladle.autoFly = { sx: ladle.x, sy: ladle.y, tx, ty, t: 0, dur: 0.38 };
+      } else {
+        ladle.loaded = false;
+        ladle.items = [];
+      }
+      return;
+    }
+
+    if (dragIng && dragIng.pointerId === e.pointerId) {
+      const item = dragIng;
+      dragIng = null;
+      const singleList = [
+        { type: item.type, ox: -12, oy: -4, rot: Math.random() * 6 },
+        { type: item.type, ox: 15, oy: 8, rot: Math.random() * 6 }
+      ];
+      if (p.x >= FX - 25 && p.x <= FX + FW + 25 && p.y >= FY - 25 && p.y <= FY + FH + 30) {
+        pourCurryMassAt(p.x, p.y, singleList, 0.72);
+      } else if (!item.moved) {
+        const tx = FX + 160 + Math.random() * (FW - 300);
+        const ty = FY + 120 + Math.random() * (FH - 240);
+        pourCurryMassAt(tx, ty, singleList, 0.72);
+      }
+      return;
+    }
+
+    if (draggingCover) {
+      draggingCover = false;
+      if (!coverMoved) {
+        const closing = cover < 0.55;
+        coverTarget = closing ? 1.0 : 0.0;
+        SFX.cover(closing);
+      } else {
+        if (cover > 0.86) coverTarget = 1.0;
+        else if (cover < 0.1) coverTarget = 0.0;
+        SFX.cover(cover > coverDragStartVal);
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', finishPointer, { passive: false });
+  canvas.addEventListener('pointercancel', finishPointer, { passive: false });
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // ==================== 更新ループ ====================
+  let idleBubbleTimer = 0, idleSpreadTimer = 0, idleHopTimer = 0;
+
+  function update(dt) {
+    time += dt;
+    BGM.update(dt);
+
+    // 角のつまみのポップアップ登場アニメ
+    if (tabRevealed && tabPopAnim < 1) {
+      tabPopAnim = Math.min(1, tabPopAnim + dt * 3.4);
+    }
+
+    // 上布団の開閉補間
+    if (!draggingCover) {
+      cover += (coverTarget - cover) * Math.min(1, dt * 10);
+    }
+
+    // 布団全体の押し潰れ＆ボヨンと戻るバネ物理（気持ちいい弾力振動）
+    const springAccel = -squash * 280 - squashVel * 11.5;
+    squashVel += springAccel * dt;
+    squash += squashVel * dt;
+    squash = Math.max(-0.55, Math.min(0.75, squash));
+
+    if (localHitAmp > 0.1) localHitAmp *= Math.pow(0.03, dt);
+    else localHitAmp = 0;
+
+    // 段階3のパンパン跳ね物理
+    if (futonHopY < 0 || futonHopVel !== 0) {
+      futonHopVel += 650 * dt;
+      futonHopY += futonHopVel * dt;
+      if (futonHopY >= 0) {
+        futonHopY = 0;
+        if (Math.abs(futonHopVel) > 65) {
+          futonHopVel = -futonHopVel * 0.36;
+          squashVel += 2.2;
+        } else {
+          futonHopVel = 0;
+        }
+      }
+    }
+
+    if (swapAnim > 0) swapAnim = Math.max(0, swapAnim - dt * 1.8);
+
+    // お玉の自動飛行または鍋への帰還
+    if (ladle.autoFly) {
+      const af = ladle.autoFly;
+      af.t += dt / af.dur;
+      if (af.t >= 1) {
+        pourCurryMassAt(af.tx, af.ty, ladle.items, 1.05);
+        ladle.loaded = false;
+        ladle.items = [];
+        ladle.autoFly = null;
+      } else {
+        const u = af.t;
+        ladle.x = af.sx + (af.tx - af.sx) * u;
+        ladle.y = af.sy + (af.ty - af.sy) * u - Math.sin(u * Math.PI) * 95;
+      }
+    } else if (!ladle.dragging) {
+      // カレーを盛る前はおたまを上下に小さく揺らして最初の操作を誘う！
+      const bobY = scoopCount === 0 ? Math.sin(time * 4.6) * 7 : Math.sin(time * 2.2) * 2;
+      const targetX = ladle.homeX;
+      const targetY = ladle.homeY + bobY;
+      ladle.x += (targetX - ladle.x) * Math.min(1, dt * 10);
+      ladle.y += (targetY - ladle.y) * Math.min(1, dt * 10);
+    }
+
+    // ドロッとしたカレー塊が粘り気をもって1〜2マス分に広がる
+    for (const b of curryBlobs) {
+      b.rx += (b.targetRx - b.rx) * Math.min(1, dt * 4.2);
+      b.ry += (b.targetRy - b.ry) * Math.min(1, dt * 4.2);
+    }
+
+    // 上布団の手のひら凹み一時アニメーション更新
+    for (let i = palmPresses.length - 1; i >= 0; i--) {
+      palmPresses[i].t += dt / palmPresses[i].dur;
+      if (palmPresses[i].t >= 1) palmPresses.splice(i, 1);
+    }
+
+    // 縁の弾けエフェクト更新
+    for (let i = edgeBursts.length - 1; i >= 0; i--) {
+      const eb = edgeBursts[i];
+      eb.r += (eb.maxR - eb.r) * Math.min(1, dt * 12);
+      eb.alpha -= dt * 2.8;
+      if (eb.alpha <= 0) edgeBursts.splice(i, 1);
+    }
+
+    // 縫い目の溝に沿って茶色い帯（カレーの川）がニュルッと伸び、縁に届いたら具材が放物線で弾け飛ぶ！
+    for (let i = seamRivers.length - 1; i >= 0; i--) {
+      const rv = seamRivers[i];
+      if (rv.currLen < rv.targetLen) {
+        const prevLen = rv.currLen;
+        rv.currLen = Math.min(rv.targetLen, rv.currLen + rv.speed * dt);
+
+        // 伸びた区間をオフスクリーンに太い2層カレー帯として焼き付ける
+        const p1x = rv.horiz ? rv.sx + rv.dir * rv.bakedLen : rv.sx;
+        const p1y = rv.horiz ? rv.sy : rv.sy + rv.dir * rv.bakedLen;
+        const clampedLen = Math.min(rv.maxLen, rv.currLen);
+        const p2x = rv.horiz ? rv.sx + rv.dir * clampedLen : rv.sx;
+        const p2y = rv.horiz ? rv.sy : rv.sy + rv.dir * clampedLen;
+
+        if (clampedLen > rv.bakedLen + 2) {
+          bakeRiverSegment(shikiLayer.ctx, p1x, p1y, p2x, p2y, rv.w);
+          if (rv.mirrorTop) {
+            bakeRiverSegment(kakeInnerLayer.ctx, p1x, p1y, p2x, p2y, rv.w * 0.95);
+          }
+          rv.bakedLen = clampedLen;
+        }
+
+        // 溝の交差点を横切ったときに一定の確率で直交する溝へニュルッと支流が分岐
+        if (!rv.branched && prevLen < rv.maxLen * 0.7) {
+          const headX = p2x, headY = p2y;
+          if (rv.horiz) {
+            for (const vx of VX) {
+              if ((rv.sx + rv.dir * prevLen - vx) * (headX - vx) <= 0 && Math.random() < 0.35) {
+                rv.branched = true;
+                const bDir = headY > FH * 0.5 ? 1 : -1;
+                const bMax = bDir > 0 ? FH - 8 - headY : headY - 8;
+                if (bMax > 25) {
+                  seamRivers.push({
+                    horiz: false, sx: vx, sy: headY, dir: bDir,
+                    currLen: 2, bakedLen: 0, targetLen: Math.min(bMax + 6, 130), maxLen: bMax,
+                    speed: rv.speed * 0.9, w: rv.w * 0.85, mirrorTop: rv.mirrorTop,
+                    ingType: (rv.ingType + 1) % 5, ejected: false, seed: rv.seed + 2, branched: true
+                  });
+                }
+                break;
+              }
+            }
+          } else {
+            for (const hy of HY) {
+              if ((rv.sy + rv.dir * prevLen - hy) * (headY - hy) <= 0 && Math.random() < 0.35) {
+                rv.branched = true;
+                const bDir = headX > FW * 0.5 ? 1 : -1;
+                const bMax = bDir > 0 ? FW - 8 - headX : headX - 8;
+                if (bMax > 25) {
+                  seamRivers.push({
+                    horiz: true, sx: headX, sy: hy, dir: bDir,
+                    currLen: 2, bakedLen: 0, targetLen: Math.min(bMax + 6, 145), maxLen: bMax,
+                    speed: rv.speed * 0.9, w: rv.w * 0.85, mirrorTop: rv.mirrorTop,
+                    ingType: (rv.ingType + 2) % 5, ejected: false, seed: rv.seed + 3, branched: true
+                  });
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // 川が布団の縁に到達した瞬間！具材が放物線を描いて弾け飛ぶ！
+      if (!rv.ejected && rv.currLen >= rv.maxLen) {
+        rv.ejected = true;
+        const endX = rv.horiz ? rv.sx + rv.dir * rv.maxLen : rv.sx;
+        const endY = rv.horiz ? rv.sy : rv.sy + rv.dir * rv.maxLen;
+        const outDX = rv.horiz ? rv.dir : 0;
+        const outDY = rv.horiz ? 0 : rv.dir;
+
+        if (outDY > 0 && sideDrips.length < 36) {
+          sideDrips.push({ x: endX, len: 8, maxLen: 26 + Math.random() * 14, w: rv.w * 0.65 });
+        }
+        ejectIngredientFromEdge(FX + endX, FY + endY, outDX, outDY, 1.2, rv.ingType);
+      }
+
+      // 弾け飛び完了後に少し余韻を残して配列整理
+      if (rv.ejected && rv.currLen >= rv.targetLen) {
+        rv.fade = (rv.fade || 0) + dt * 2.5;
+        if (rv.fade >= 1) seamRivers.splice(i, 1);
+      }
+    }
+
+    // 側面垂れカレーの成長
+    for (const d of sideDrips) {
+      if (d.len < d.maxLen) d.len = Math.min(d.maxLen, d.len + dt * 18);
+    }
+
+    // カレー雫飛沫の移動と着弾
+    for (let i = splatDrops.length - 1; i >= 0; i--) {
+      const sp = splatDrops[i];
+      sp.age += dt;
+      sp.vy += sp.g * dt;
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      if (sp.age >= sp.life) {
+        stampDropLanding(sp.x, sp.y, sp.r, sp.seed);
+        splatDrops.splice(i, 1);
+      }
+    }
+
+    // 弾け飛んだ具材の放物線移動＆白いカレー皿での着地2段バウンド演出！
+    for (let i = flyingIngs.length - 1; i >= 0; i--) {
+      const ing = flyingIngs[i];
+      ing.t += dt / ing.dur;
+      ing.rot += ing.vrot * dt;
+
+      const u = Math.min(1, ing.t);
+      // 物理放物線 4*h*u*(1-u)
+      ing.x = ing.sx + (ing.tx - ing.sx) * u;
+      ing.y = ing.sy + (ing.ty - ing.sy) * u - 4 * ing.arcH * u * (1 - u);
+
+      if (ing.t >= 1) {
+        if (ing.phase === 'toChain') {
+          handleChainLanding(ing);
+        } else if (ing.phase === 'toPlate') {
+          // 白いカレー皿に着地した瞬間、そのままお皿の上で気持ちよく2回バウンドして跳ねる！
+          const pl = PLATES[ing.type];
+          pl.bounceTilt = 1.0;
+          pl.rouxAmt = Math.min(1.0, pl.rouxAmt + 0.08);
+          SFX.plateBounce(1.0);
+
+          ing.phase = 'plateHop1';
+          ing.sx = ing.tx; ing.sy = ing.ty;
+          ing.arcH = 38;
+          ing.t = 0; ing.dur = 0.24;
+          ing.vrot *= 0.45;
+        } else if (ing.phase === 'plateHop1') {
+          SFX.plateBounce(0.6);
+          ing.phase = 'plateHop2';
+          ing.arcH = 15;
+          ing.t = 0; ing.dur = 0.16;
+          ing.vrot *= 0.35;
+        } else {
+          // バウンド完了してお皿の山に盛り付け定着！
+          const pile = platePiles[ing.type];
+          if (pile.length < MAX_PER_TYPE) {
+            const slot = getPlateSlotPos(ing.type, pile.length);
+            pile.push({ x: slot.x, y: slot.y, baseY: slot.y, vy: -45, rot: (Math.random() - 0.5) * 0.65 });
+          } else if (stage >= 4 && poolFloaters.length < 14) {
+            poolFloaters.push({
+              type: ing.type, ang: Math.random() * 6.28, dist: 0.2 + Math.random() * 0.5,
+              rot: ing.rot, bob: Math.random() * 6
+            });
+          } else if (pile.length > 0) {
+            pile[pile.length - 1].vy = -120;
+          }
+          flyingIngs.splice(i, 1);
+        }
+      }
+    }
+
+    // カレー皿と盛り付け済み具材のバウンド物理
+    for (let i = 0; i < 5; i++) {
+      if (PLATES[i].bounceTilt > 0.01) PLATES[i].bounceTilt *= Math.pow(0.02, dt);
+      else PLATES[i].bounceTilt = 0;
+
+      for (const it of platePiles[i]) {
+        if (it.y < it.baseY || it.vy !== 0) {
+          it.vy += 620 * dt;
+          it.y += it.vy * dt;
+          if (it.y >= it.baseY) {
+            it.y = it.baseY;
+            if (Math.abs(it.vy) > 45) it.vy = -it.vy * 0.32;
+            else it.vy = 0;
+          }
+        }
+      }
+    }
+
+    // 物干し布団の揺れ減衰
+    for (const hf of hangingFutons) {
+      if (hf.swingBoost > 0.001) hf.swingBoost *= Math.pow(0.18, dt);
+      else hf.swingBoost = 0;
+    }
+
+    // 太陽光の光粒の浮遊（常時稼働）
+    for (const m of sunMotes) {
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      if (m.x > 920) m.x = 20;
+      if (m.y < 30) m.y = 610;
+      if (m.y > 620) m.y = 40;
+    }
+
+    // ==================== 30秒以上放置でも動き続ける世界 ====================
+    // 1. 鍋とおたまの湯気＆ぐつぐつ泡立ち
+    idleBubbleTimer -= dt;
+    if (idleBubbleTimer <= 0) {
+      idleBubbleTimer = 0.22 + Math.random() * 0.24;
+      const ang = Math.random() * Math.PI * 2;
+      const dist = Math.random() * (POT.r - 34);
+      potBubbles.push({
+        x: POT.x + Math.cos(ang) * dist,
+        y: POT.y + Math.sin(ang) * dist,
+        r: 2, maxR: 8 + Math.random() * 10, age: 0, dur: 0.65 + Math.random() * 0.45
+      });
+      // 鍋から立ち上る湯気＋初期はおたまからも湯気を立てて目を引く
+      potSteams.push({
+        x: POT.x + (Math.random() - 0.5) * 100,
+        y: POT.y - 20 + (Math.random() - 0.5) * 36,
+        age: 0, dur: 1.7 + Math.random() * 0.7, drift: (Math.random() - 0.5) * 26
+      });
+      if (scoopCount === 0 && !ladle.dragging) {
+        potSteams.push({
+          x: ladle.x - 10 + (Math.random() - 0.5) * 28,
+          y: ladle.y - 8,
+          age: 0, dur: 1.35, drift: -8 + (Math.random() - 0.5) * 16
+        });
+      }
+      if (Math.random() < 0.16) SFX.bubble();
+    }
+    for (let i = potBubbles.length - 1; i >= 0; i--) {
+      const bb = potBubbles[i];
+      bb.age += dt;
+      bb.r = bb.maxR * Math.sin((bb.age / bb.dur) * Math.PI * 0.85);
+      if (bb.age >= bb.dur) potBubbles.splice(i, 1);
+    }
+    for (let i = potSteams.length - 1; i >= 0; i--) {
+      const st = potSteams[i];
+      st.age += dt;
+      if (st.age >= st.dur) potSteams.splice(i, 1);
+    }
+
+    // 2. 放置中も黄土色滲みと溝の川がゆっくりじわじわ広がる
+    idleSpreadTimer -= dt;
+    if (idleSpreadTimer <= 0) {
+      idleSpreadTimer = stage >= 1 ? 0.95 : 1.6;
+      if (curryBlobs.length > 0) {
+        const b = curryBlobs[Math.floor(Math.random() * curryBlobs.length)];
+        const isCov = cover > 0.3 && (FX + b.x) < (FX + FW * cover);
+        stampTwoLayerOnFuton(b.x, b.y, b.rx * 0.95, b.ry * 0.95, b.lobes, 0.25, isCov);
+        if (stage >= 1 && seamRivers.length < 10 && Math.random() < 0.5) {
+          advanceOrSpawnSeamRivers(b.x, b.y, 0.42, isCov, null);
+        }
+      }
+      if (stage >= 4 && poolAmount < 1) {
+        poolAmount = Math.min(1, poolAmount + 0.015);
+      }
+    }
+
+    // 3. カレー皿の具材や段階3の布団が時々ぴょこんと跳ねる
+    idleHopTimer -= dt;
+    if (idleHopTimer <= 0) {
+      idleHopTimer = 1.4 + Math.random() * 1.1;
+      const nonEmpty = platePiles.filter(p => p.length > 0);
+      if (nonEmpty.length > 0) {
+        const pile = nonEmpty[Math.floor(Math.random() * nonEmpty.length)];
+        pile[Math.floor(Math.random() * pile.length)].vy = -125;
+      }
+      if (stage >= 3 && futonHopY === 0) {
+        futonHopVel = -120;
+        squashVel += 1.8;
+      }
+    }
+  }
+
+  // ==================== 布団の波打つ輪郭・ふっくら陰影・四隅のシワ・白い枕 ====================
+  // 外周の輪郭をわずかに柔らかく波打たせたパス（方眼紙感ゼロの布らしさ）
+  function traceSoftWavyFutonPath(c, x, y, w, h, extraPuff = 0) {
+    const cr = 30;
+    const wave = 4.5 + extraPuff * 0.45;
+    c.beginPath();
+    c.moveTo(x + cr, y);
+
+    // 上辺：4マスのふっくらした緩やかな波打ち
+    for (let i = 0; i < COLS; i++) {
+      const x1 = x + (w / COLS) * i + (i === 0 ? cr : 0);
+      const x2 = x + (w / COLS) * (i + 1) - (i === COLS - 1 ? cr : 0);
+      const midX = (x1 + x2) * 0.5;
+      const localPush = localHitAmp * Math.exp(-Math.abs(midX - (FX + localHitX)) / 180) * 0.25;
+      const wy = y - wave - localPush + Math.sin(i * 1.9 + 0.4) * 1.8;
+      c.quadraticCurveTo(midX, wy, x2, y + (i < COLS - 1 ? 1.8 : 0));
+    }
+    c.quadraticCurveTo(x + w + 3, y, x + w, y + cr);
+
+    // 右辺：3マスの緩やかな波打ち
+    for (let j = 0; j < ROWS; j++) {
+      const y1 = y + (h / ROWS) * j + (j === 0 ? cr : 0);
+      const y2 = y + (h / ROWS) * (j + 1) - (j === ROWS - 1 ? cr : 0);
+      const midY = (y1 + y2) * 0.5;
+      const wx = x + w + wave + Math.cos(j * 2.1) * 1.8;
+      c.quadraticCurveTo(wx, midY, x + w - (j < ROWS - 1 ? 1.8 : 0), y2);
+    }
+    c.quadraticCurveTo(x + w, y + h + 3, x + w - cr, y + h);
+
+    // 下辺：4マスの緩やかな波打ち
+    for (let i = COLS - 1; i >= 0; i--) {
+      const x1 = x + (w / COLS) * (i + 1) - (i === COLS - 1 ? cr : 0);
+      const x2 = x + (w / COLS) * i + (i === 0 ? cr : 0);
+      const midX = (x1 + x2) * 0.5;
+      const localPush = localHitAmp * Math.exp(-Math.abs(midX - (FX + localHitX)) / 180) * 0.25;
+      const wy = y + h + wave + localPush + Math.sin(i * 2.2) * 1.8;
+      c.quadraticCurveTo(midX, wy, x2, y + h - (i > 0 ? 1.8 : 0));
+    }
+    c.quadraticCurveTo(x - 3, y + h, x, y + h - cr);
+
+    // 左辺：3マスの緩やかな波打ち
+    for (let j = ROWS - 1; j >= 0; j--) {
+      const y1 = y + (h / ROWS) * (j + 1) - (j === ROWS - 1 ? cr : 0);
+      const y2 = y + (h / ROWS) * j + (j === 0 ? cr : 0);
+      const midY = (y1 + y2) * 0.5;
+      const wx = x - wave - Math.sin(j * 1.8) * 1.8;
+      c.quadraticCurveTo(wx, midY, x + (j > 0 ? 1.8 : 0), y2);
+    }
+    c.quadraticCurveTo(x, y - 3, x + cr, y);
+    c.closePath();
+  }
+
+  // 直線の濃い二重ステッチを廃止！谷間にだけ淡い影を落とし、各マス中央をふっくら明るく盛り上げ、四隅にシワを入れる
+  function drawPlumpBeddingSurface(c, x, y, w, h, warmTint = 0) {
+    c.save();
+    c.translate(x, y);
+
+    // ベース生地（清潔な干したてオフホワイト〜ソフト陰影）
+    const baseG = c.createLinearGradient(0, 0, w * 0.3, h);
+    const bCol = warmTint > 0.01
+      ? `rgb(255, ${Math.round(253 - warmTint * 16)}, ${Math.round(249 - warmTint * 58)})`
+      : '#f4f6fa';
+    baseG.addColorStop(0, '#fcfdff');
+    baseG.addColorStop(0.6, bCol);
+    baseG.addColorStop(1, warmTint > 0.01 ? '#f5ebd2' : '#eaEEF5');
+    c.fillStyle = baseG;
+    c.fillRect(-20, -20, w + 40, h + 40);
+
+    // 1. 各マス（4×3）の中央をふっくら明るく盛り上げるソフト立体ハイライト
+    for (let r = 0; r < ROWS; r++) {
+      for (let col = 0; col < COLS; col++) {
+        const cx = (col + 0.5) * CELL_W;
+        const cy = (r + 0.5) * CELL_H;
+        const rad = Math.hypot(CELL_W, CELL_H) * 0.54;
+        const moundG = c.createRadialGradient(cx - 10, cy - 12, 8, cx, cy, rad);
+        moundG.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+        moundG.addColorStop(0.58, 'rgba(255, 255, 255, 0.45)');
+        moundG.addColorStop(1, 'rgba(202, 212, 226, 0.0)');
+        c.fillStyle = moundG;
+        c.fillRect(col * CELL_W - 8, r * CELL_H - 8, CELL_W + 16, CELL_H + 16);
+      }
+    }
+
+    // 2. 縫い目の谷間にだけ淡く柔らかい影を落とす（直線定規や破線ステッチなし！）
+    const valleyW = 24;
+    for (const vx of VX) {
+      const vg = c.createLinearGradient(vx - valleyW, 0, vx + valleyW, 0);
+      vg.addColorStop(0, 'rgba(186, 196, 212, 0)');
+      vg.addColorStop(0.46, 'rgba(176, 188, 206, 0.27)');
+      vg.addColorStop(0.58, 'rgba(255, 255, 255, 0.35)');
+      vg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      c.fillStyle = vg;
+      c.fillRect(vx - valleyW, 4, valleyW * 2, h - 8);
+    }
+    for (const hy of HY) {
+      const hg = c.createLinearGradient(0, hy - valleyW, 0, hy + valleyW);
+      hg.addColorStop(0, 'rgba(186, 196, 212, 0)');
+      hg.addColorStop(0.46, 'rgba(176, 188, 206, 0.27)');
+      hg.addColorStop(0.58, 'rgba(255, 255, 255, 0.35)');
+      hg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      c.fillStyle = hg;
+      c.fillRect(4, hy - valleyW, w - 8, valleyW * 2);
+    }
+
+    // 谷間の交差点のほんのり柔らかなくぼみ影
+    for (const vx of VX) {
+      for (const hy of HY) {
+        const tg = c.createRadialGradient(vx, hy, 2, vx, hy, 20);
+        tg.addColorStop(0, 'rgba(164, 176, 196, 0.26)');
+        tg.addColorStop(1, 'rgba(164, 176, 196, 0)');
+        c.fillStyle = tg;
+        c.beginPath(); c.arc(vx, hy, 20, 0, Math.PI * 2); c.fill();
+      }
+    }
+
+    // 3. 四隅の布のシワ（生地の引きつれドレープ陰影と白ハイライト）
+    const corners = [
+      { ox: 12, oy: 12, sx: 1, sy: 1 },
+      { ox: w - 12, oy: 12, sx: -1, sy: 1 },
+      { ox: 12, oy: h - 12, sx: 1, sy: -1 },
+      { ox: w - 12, oy: h - 12, sx: -1, sy: -1 }
+    ];
+    c.lineCap = 'round';
+    for (const cn of corners) {
+      const folds = [
+        [54, 24, 28, 8],
+        [38, 44, 16, 22],
+        [22, 56, 6, 30]
+      ];
+      for (const [ex, ey, cx1, cy1] of folds) {
+        c.strokeStyle = 'rgba(174, 186, 204, 0.34)';
+        c.lineWidth = 3;
+        c.beginPath();
+        c.moveTo(cn.ox, cn.oy);
+        c.quadraticCurveTo(cn.ox + cn.sx * cx1, cn.oy + cn.sy * cy1, cn.ox + cn.sx * ex, cn.oy + cn.sy * ey);
+        c.stroke();
+
+        c.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+        c.lineWidth = 1.8;
+        c.beginPath();
+        c.moveTo(cn.ox + cn.sx * 2, cn.oy + cn.sy * 1);
+        c.quadraticCurveTo(cn.ox + cn.sx * (cx1 + 2), cn.oy + cn.sy * (cy1 - 2), cn.ox + cn.sx * ex, cn.oy + cn.sy * (ey - 2));
+        c.stroke();
+      }
+    }
+
+    // 外周縁のふっくら丸みインナーシェード
+    const rimShade = c.createLinearGradient(0, h - 34, 0, h);
+    rimShade.addColorStop(0, 'rgba(175, 186, 204, 0)');
+    rimShade.addColorStop(1, 'rgba(172, 182, 198, 0.25)');
+    c.fillStyle = rimShade;
+    c.fillRect(0, h - 34, w, 34);
+
+    c.restore();
+  }
+
+  // 干したてのふかふか白い枕を描画
+  function drawWhitePillow(c) {
+    const { x, y, w, h } = PILLOW;
+    c.save();
+    c.translate(FX + x, FY + y);
+
+    // 敷布団の上に落ちる枕の柔らかい影
+    c.fillStyle = 'rgba(135, 148, 170, 0.26)';
+    roundRectPath(c, 5, 9, w + 2, h + 2, 32);
+    c.fill();
+
+    // 枕のぷっくり波打つ輪郭パス
+    c.beginPath();
+    c.moveTo(22, 0);
+    c.quadraticCurveTo(w * 0.5, 5, w - 22, 0);
+    c.quadraticCurveTo(w + 4, -2, w, 24);
+    c.quadraticCurveTo(w - 4, h * 0.5, w, h - 24);
+    c.quadraticCurveTo(w + 4, h + 2, w - 22, h);
+    c.quadraticCurveTo(w * 0.5, h - 5, 22, h);
+    c.quadraticCurveTo(-4, h + 2, 0, h - 24);
+    c.quadraticCurveTo(4, h * 0.5, 0, 24);
+    c.quadraticCurveTo(-4, -2, 22, 0);
+    c.closePath();
+
+    const pg = c.createRadialGradient(w * 0.42, h * 0.42, 10, w * 0.5, h * 0.5, h * 0.65);
+    pg.addColorStop(0, '#ffffff');
+    pg.addColorStop(0.68, '#f8faff');
+    pg.addColorStop(1, '#e3eaf4');
+    c.fillStyle = pg;
+    c.fill();
+
+    c.save();
+    c.clip();
+
+    // 枕中央の優しいくぼみ陰影とふっくらハイライト
+    const dipG = c.createRadialGradient(w * 0.52, h * 0.5, 6, w * 0.5, h * 0.5, w * 0.42);
+    dipG.addColorStop(0, 'rgba(186, 198, 216, 0.22)');
+    dipG.addColorStop(0.65, 'rgba(255, 255, 255, 0.5)');
+    dipG.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    c.fillStyle = dipG;
+    c.fillRect(0, 0, w, h);
+
+    // 枕の四隅のシワ
+    c.strokeStyle = 'rgba(176, 188, 206, 0.38)';
+    c.lineWidth = 2.2;
+    c.lineCap = 'round';
+    [[10, 10, 1, 1], [w - 10, 10, -1, 1], [10, h - 10, 1, -1], [w - 10, h - 10, -1, -1]].forEach(([cx0, cy0, sx, sy]) => {
+      c.beginPath(); c.moveTo(cx0, cy0); c.lineTo(cx0 + sx * 22, cy0 + sy * 14); c.stroke();
+      c.beginPath(); c.moveTo(cx0, cy0); c.lineTo(cx0 + sx * 13, cy0 + sy * 24); c.stroke();
+    });
+
+    // 枕についた2層カレー染み！
+    c.drawImage(pillowLayer.canvas, 0, 0);
+    c.restore();
+
+    c.strokeStyle = 'rgba(196, 206, 220, 0.65)';
+    c.lineWidth = 2;
+    c.stroke();
+    c.restore();
+  }
+
+  // ==================== メイン描画 ====================
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    const vw = canvas.width / dpr, vh = canvas.height / dpr;
+
+    // 画面端まで広がる日当たりの良い和室・フローリング縁側背景
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, vh);
+    bgGrad.addColorStop(0, '#dcf1ff');
+    bgGrad.addColorStop(0.09, '#eef8ff');
+    bgGrad.addColorStop(0.10, '#f4e1be');
+    bgGrad.addColorStop(1, '#e2c495');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, vw, vh);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    drawCompressedClotheslineArea();
+    drawFloorPoolAndStains();
+    drawMainFutonAndCover();
+    drawWindowSunlightBeams();
+    drawRightKitchenAndDottedGuide();
+    drawBottomCurryRicePlates();
+    drawActiveEffectsAndDrags();
+
+    ctx.restore();
+  }
+
+  // 1. 半分の高さに圧縮した上部物干しエリア（白い布団6枚が風で揺れる）
+  function drawCompressedClotheslineArea() {
+    // 窓辺の敷居と木目フローリング
+    ctx.fillStyle = '#c8ecd0';
+    ctx.fillRect(-200, 62, LW + 400, 14);
+    ctx.fillStyle = '#d5b27e';
+    ctx.fillRect(-200, 74, LW + 400, 8);
+
+    ctx.strokeStyle = 'rgba(162, 118, 68, 0.18)';
+    ctx.lineWidth = 2;
+    for (let y = 122; y < LH; y += 52) {
+      ctx.beginPath(); ctx.moveTo(-200, y); ctx.lineTo(LW + 200, y); ctx.stroke();
+    }
+
+    // 物干し竿（高さ半分エリア内にコンパクト配置）
+    const poleG = ctx.createLinearGradient(0, 11, 0, 18);
+    poleG.addColorStop(0, '#dce3ab');
+    poleG.addColorStop(1, '#8c9c54');
+    ctx.fillStyle = poleG;
+    roundRectPath(ctx, 24, 11, 868, 7, 3.5);
+    ctx.fill();
+
+    const swapReady = canSwapFuton();
+    hangingFutons.forEach((hf, idx) => {
+      const wind = Math.sin(time * 1.7 + hf.swingPhase) * 0.045 + Math.sin(time * 8) * hf.swingBoost;
+      const bounceY = (swapReady && !hf.dirty) ? Math.sin(time * 5.8 + idx) * 3.5 : 0;
+
+      ctx.save();
+      ctx.translate(hf.x + hf.w * 0.5, hf.y + bounceY);
+      ctx.transform(1, 0, wind, 1, 0, 0);
+
+      ctx.fillStyle = 'rgba(40, 60, 30, 0.13)';
+      roundRectPath(ctx, -hf.w * 0.5 + 3, 4, hf.w, hf.h, 9);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      roundRectPath(ctx, -hf.w * 0.5, 0, hf.w, hf.h, 9);
+      ctx.fill();
+
+      ctx.save();
+      roundRectPath(ctx, -hf.w * 0.5, 0, hf.w, hf.h, 9);
+      ctx.clip();
+      ctx.drawImage(hf.layer.canvas, -hf.w * 0.5, 0);
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(180, 190, 205, 0.6)';
+      ctx.lineWidth = 1.5;
+      roundRectPath(ctx, -hf.w * 0.5, 0, hf.w, hf.h, 9);
+      ctx.stroke();
+
+      // 洗濯バサミ
+      [-hf.w * 0.3, hf.w * 0.3].forEach(px => {
+        ctx.fillStyle = hf.dirty ? '#e86f52' : '#4aa8e0';
+        roundRectPath(ctx, px - 4, -5, 8, 11, 2.5);
+        ctx.fill();
+      });
+
+      if (swapReady && !hf.dirty) {
+        const pulse = 0.55 + 0.45 * Math.sin(time * 6 + idx);
+        ctx.strokeStyle = `rgba(255, 196, 36, ${pulse})`;
+        ctx.lineWidth = 3;
+        roundRectPath(ctx, -hf.w * 0.5 - 3, -3, hf.w + 6, hf.h + 6, 11);
+        ctx.stroke();
+      }
+      ctx.restore();
+    });
+  }
+
+  // 2. 床の染み＆段階4の2層カレー池と浮かぶ具材
+  function drawFloorPoolAndStains() {
+    ctx.drawImage(floorLayer.canvas, 0, 0);
+
+    if (stage >= 4 && poolAmount > 0.02) {
+      const px = FX + FW * 0.5;
+      const py = FY + FH + 34;
+      const rx = 175 + 205 * poolAmount;
+      const ry = 18 + 20 * poolAmount;
+
+      // 布団の溝から床の池へ流れ落ちる2層カレー川
+      VX.forEach((vx, idx) => {
+        const sx = FX + vx;
+        const w = (12 + idx * 2) * poolAmount;
+        ctx.fillStyle = 'rgba(208, 148, 20, 0.48)';
+        ctx.fillRect(sx - w * 1.5, FY + FH - 6, w * 3, 40);
+        ctx.fillStyle = '#632a05';
+        ctx.fillRect(sx - w * 0.9, FY + FH - 6, w * 1.8, 40);
+      });
+
+      const poolLobes = makeLobes(14, 2.4, 0.12);
+      drawTwoLayerCurryMass(ctx, px, py, rx, ry, poolLobes, 1.0, 1.2, true);
+
+      poolFloaters.forEach((fl, idx) => {
+        const fx = px + Math.cos(fl.ang + time * 0.35) * rx * fl.dist;
+        const fy = py + Math.sin(fl.ang + time * 0.35) * ry * fl.dist * 0.58 + Math.sin(time * 3 + fl.bob) * 2.5;
+        drawIngredient(ctx, fl.type, fx, fy - 2, 17, fl.rot + Math.sin(time * 1.8 + idx) * 0.15, 0.65);
+      });
+    }
+  }
+
+  // 3. 2〜3割拡大した干したての真っ白な敷布団・白い枕・ニュルッと伸びる川・上布団・角のつまみ
+  function drawMainFutonAndCover() {
+    const puff = futonInflate * 14 + (stage >= 3 ? Math.sin(time * 4.5) * 2.5 : 0);
+    const thickness = Math.max(12, 24 + futonInflate * 12 - squash * 16);
+    const swapScale = swapAnim > 0 ? (1 - Math.sin(swapAnim * Math.PI) * 0.05) : 1;
+
+    // 叩くたびに布団全体が押し潰れてボヨンと戻る変形スケール
+    const scaleX = (1 + squash * 0.068) * swapScale;
+    const scaleY = (1 - squash * 0.088) * swapScale;
+
+    ctx.save();
+    const cx = FX + FW * 0.5;
+    const cy = FY + FH * 0.72 + futonHopY + squash * 14;
+    ctx.translate(cx, cy);
+    ctx.scale(scaleX, scaleY);
+    ctx.translate(-cx, -(FY + FH * 0.72));
+
+    // (A) 床へのふかふかドロップシャドウ
+    ctx.save();
+    ctx.fillStyle = 'rgba(84, 58, 28, 0.22)';
+    traceSoftWavyFutonPath(ctx, FX + 8, FY + thickness + 9 - futonHopY * 0.5, FW, FH, puff);
+    ctx.fill();
+    ctx.restore();
+
+    // (B) 布団の厚みマチ側面と垂れる濃厚カレー
+    ctx.save();
+    const sideG = ctx.createLinearGradient(FX, FY + FH - 12, FX, FY + FH + thickness);
+    sideG.addColorStop(0, '#f5f7fb');
+    sideG.addColorStop(0.55, '#dfe5ef');
+    sideG.addColorStop(1, '#c6cfdd');
+    ctx.fillStyle = sideG;
+    traceSoftWavyFutonPath(ctx, FX, FY + thickness, FW, FH, puff);
+    ctx.fill();
+
+    for (const d of sideDrips) {
+      const dx = FX + d.x, dy = FY + FH + 2;
+      ctx.fillStyle = 'rgba(208, 148, 20, 0.48)';
+      ctx.beginPath();
+      ctx.arc(dx, dy + d.len * 0.6, d.w * 0.78, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#5e2704';
+      ctx.beginPath();
+      ctx.moveTo(dx - d.w * 0.55, dy - 4);
+      ctx.quadraticCurveTo(dx - d.w * 0.45, dy + d.len, dx, dy + d.len + 4);
+      ctx.quadraticCurveTo(dx + d.w * 0.45, dy + d.len, dx + d.w * 0.55, dy - 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // (C) 干したての真っ白な敷布団本体
+    ctx.save();
+    traceSoftWavyFutonPath(ctx, FX, FY, FW, FH, puff);
+    ctx.clip();
+
+    const warmTint = stage >= 1 ? Math.min(0.32, stainAccum * 0.0012) : 0;
+    drawPlumpBeddingSurface(ctx, FX, FY, FW, FH, warmTint);
+
+    // 定着済みの2層カレー染み＆溝の川
+    ctx.drawImage(shikiLayer.canvas, FX, FY);
+
+    // 現在ニュルッと伸びている最中のカレーの川（先端ぷっくり＆白い油ハイライトつき！）
+    drawActiveSeamRivers(ctx, FX, FY, 1.0);
+
+    // 干したての白い枕（敷布団の左側にぷっくり乗る）
+    drawWhitePillow(ctx);
+
+    // 1〜2マスを覆うドロッとした生カレールー塊＋白い油ハイライト＋立体的に乗った具材！
+    for (const b of curryBlobs) {
+      const bx = FX + b.x, by = FY + b.y;
+      drawTwoLayerCurryMass(ctx, bx, by, b.rx, b.ry, b.lobes, 1.05, b.seed, true);
+      for (const it of b.items) {
+        const scaleProgress = Math.min(1, b.rx / Math.max(1, b.targetRx) + 0.25);
+        drawIngredient(ctx, it.type, bx + it.ox * scaleProgress, by + it.oy * scaleProgress, (it.r || 24), it.rot, 0.48);
+      }
+    }
+
+    ctx.restore();
+
+    // 敷布団の柔らかな波打ち輪郭線（淡いブルーグレー）
+    ctx.strokeStyle = 'rgba(194, 204, 220, 0.75)';
+    ctx.lineWidth = 2;
+    traceSoftWavyFutonPath(ctx, FX, FY, FW, FH, puff);
+    ctx.stroke();
+
+    // (D) 上布団（かぶせ＆めくりおそろい模様・手のひら凹みと滲み出し）＋角のつまみ
+    drawTopCoverAndCornerTab(puff);
+
+    ctx.restore();
+  }
+
+  // 縫い目の溝をニュルッと走る川のリアルタイムアニメーション描画
+  function drawActiveSeamRivers(c, ox, oy, alphaScale = 1) {
+    for (const rv of seamRivers) {
+      const len = Math.min(rv.maxLen, rv.currLen);
+      if (len < 2) continue;
+      const x1 = ox + rv.sx;
+      const y1 = oy + rv.sy;
+      const x2 = ox + (rv.horiz ? rv.sx + rv.dir * len : rv.sx);
+      const y2 = oy + (rv.horiz ? rv.sy : rv.sy + rv.dir * len);
+      const fadeA = rv.fade ? Math.max(0, 1 - rv.fade) : 1;
+
+      c.save();
+      c.globalAlpha = alphaScale * fadeA;
+      c.lineCap = 'round';
+
+      // 外周：半透明黄土色の滲み帯
+      c.strokeStyle = 'rgba(210, 152, 24, 0.48)';
+      c.lineWidth = rv.w * 1.75;
+      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+      // 中心：濃い茶色のルー帯
+      c.strokeStyle = '#5c2604';
+      c.lineWidth = rv.w;
+      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+      // 先端がニュルッと丸く膨らむルーの頭と、運ばれている具材のふくらみ
+      if (!rv.ejected) {
+        c.fillStyle = '#562203';
+        c.beginPath();
+        c.arc(x2, y2, rv.w * 0.66, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = 'rgba(255, 250, 235, 0.72)';
+        c.beginPath();
+        c.arc(x2 - rv.w * 0.18, y2 - rv.w * 0.18, Math.max(2.5, rv.w * 0.18), 0, Math.PI * 2);
+        c.fill();
+      }
+
+      // 白い油ツヤのハイライト筋
+      c.strokeStyle = 'rgba(255, 250, 236, 0.52)';
+      c.lineWidth = Math.max(2.2, rv.w * 0.2);
+      c.beginPath();
+      c.moveTo(x1 - 2, y1 - 2);
+      c.lineTo(x2 - 2, y2 - 2);
+      c.stroke();
+
+      c.restore();
+    }
+  }
+
+  function drawTopCoverAndCornerTab(puff) {
+    const foldX = FX + FW * cover;
+    const peeledW = FW * (1 - cover);
+    const flapW = cover > 0.04 ? Math.max(0, Math.min(peeledW, foldX - 18)) : 0;
+    const liftY = -6 - futonInflate * 5;
+
+    // 1. かぶさっている上布団の表面 (FX .. foldX)
+    if (cover > 0.02 && foldX - FX > 6) {
+      const covW = foldX - FX;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(65, 50, 30, 0.18)';
+      roundRectPath(ctx, FX + 4, FY + 8, covW + 6, FH + 6, 26);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(FX - 24, FY + liftY - 28, covW + 26, FH + 64);
+      ctx.clip();
+
+      ctx.fillStyle = '#e3e8f0';
+      traceSoftWavyFutonPath(ctx, FX, FY + liftY + 10, FW, FH, puff + 2);
+      ctx.fill();
+
+      traceSoftWavyFutonPath(ctx, FX, FY + liftY, FW, FH, puff + 2);
+      ctx.save();
+      ctx.clip();
+
+      // 上布団のふっくら盛り上がり陰影と四隅のシワ（方眼紙ステッチなし）
+      drawPlumpBeddingSurface(ctx, FX, FY + liftY, FW, FH, 0);
+
+      // 上布団だと一目で分かる上品な淡い空色の縁パイピング
+      ctx.strokeStyle = 'rgba(135, 196, 235, 0.45)';
+      ctx.lineWidth = 10;
+      traceSoftWavyFutonPath(ctx, FX + 8, FY + liftY + 8, FW - 16, FH - 16, puff * 0.5);
+      ctx.stroke();
+
+      // 下布団の溝をニュルッと伸びているカレー川が、上布団の溝にもうっすら黄土色〜茶色で滲み透けて見える！
+      drawActiveSeamRivers(ctx, FX, FY + liftY, 0.42);
+
+      // 叩いた箇所の手のひらサイズの凹みと2層カレー滲み出し（定着分）
+      ctx.drawImage(kakeOuterLayer.canvas, FX, FY + liftY);
+
+      // 叩いた直後のぷるんと沈む手のひら凹みアニメーション
+      for (const pp of palmPresses) {
+        const u = Math.sin(pp.t * Math.PI);
+        const r = Math.max(4, pp.r * (0.75 + 0.25 * pp.t));
+        const g = ctx.createRadialGradient(FX + pp.x, FY + liftY + pp.y, 4, FX + pp.x, FY + liftY + pp.y, r);
+        g.addColorStop(0, `rgba(138, 152, 174, ${0.42 * u})`);
+        g.addColorStop(0.75, `rgba(170, 182, 200, ${0.18 * u})`);
+        g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(FX + pp.x, FY + liftY + pp.y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(186, 198, 214, 0.8)';
+      ctx.lineWidth = 2;
+      traceSoftWavyFutonPath(ctx, FX, FY + liftY, FW, FH, puff + 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2. めくっている途中の上布団「裏面」（上下おそろいの2層カレー模様＆川の転写が見える！）
+    if (flapW > 10 && cover > 0.04 && cover < 0.98) {
+      const fx0 = foldX - flapW;
+      const fy0 = FY + liftY - 3;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(50, 36, 18, 0.22)';
+      roundRectPath(ctx, fx0 - 4, fy0 + 11, flapW + 10, FH + 6, 24);
+      ctx.fill();
+
+      roundRectPath(ctx, fx0, fy0, flapW, FH, 24);
+      ctx.fillStyle = '#fcfdff';
+      ctx.fill();
+      ctx.clip();
+
+      const srcX = Math.max(0, FW - peeledW);
+      const srcW = Math.max(2, peeledW);
+      ctx.save();
+      ctx.translate(foldX, fy0);
+      ctx.scale(-flapW / srcW, 1);
+      drawPlumpBeddingSurface(ctx, -srcX, 0, FW, FH, 0);
+      ctx.drawImage(kakeInnerLayer.canvas, srcX, 0, srcW, FH, 0, 0, srcW, FH);
+      ctx.restore();
+
+      const foldShade = ctx.createLinearGradient(foldX - Math.min(48, flapW), 0, foldX, 0);
+      foldShade.addColorStop(0, 'rgba(160, 170, 186, 0)');
+      foldShade.addColorStop(0.75, 'rgba(255, 255, 255, 0.5)');
+      foldShade.addColorStop(1, 'rgba(148, 158, 175, 0.3)');
+      ctx.fillStyle = foldShade;
+      ctx.fillRect(fx0, fy0, flapW, FH);
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(186, 198, 214, 0.85)';
+      ctx.lineWidth = 2;
+      roundRectPath(ctx, fx0, fy0, flapW, FH, 24);
+      ctx.stroke();
+    }
+
+    // 折り目のふっくら丸いロール断面（かぶせ中のみ）
+    if (cover > 0.03) {
+      const rollW = 22 + futonInflate * 6;
+      const rollG = ctx.createLinearGradient(foldX - rollW * 0.6, 0, foldX + rollW * 0.5, 0);
+      rollG.addColorStop(0, '#dce2ec');
+      rollG.addColorStop(0.45, '#ffffff');
+      rollG.addColorStop(1, '#c8d0de');
+      ctx.fillStyle = rollG;
+      roundRectPath(ctx, foldX - rollW * 0.55, FY + liftY - 4, rollW, FH + 8, rollW * 0.5);
+      ctx.fill();
+    }
+
+    // 3. UIの誘導：カレーを盛り掛ける前はボタンを隠し、一定量乗った瞬間に布団の角のつまみが現れて揺れる！
+    if (tabRevealed) {
+      const tab = getCornerTabPos();
+      // ポヨンと弾む登場イージング＋未かぶせ時のプルプル揺れ誘導
+      const popScale = tabPopAnim < 1
+        ? (tabPopAnim < 0.7 ? (tabPopAnim / 0.7) * 1.18 : 1.18 - ((tabPopAnim - 0.7) / 0.3) * 0.18)
+        : 1.0;
+      const shakeRot = (cover < 0.25 && !draggingCover)
+        ? Math.sin(time * 9.5) * 0.14 * (0.6 + 0.4 * Math.sin(time * 2.4))
+        : 0;
+      const nudgeX = (cover < 0.25 && !draggingCover) ? Math.sin(time * 6.5) * 5 : 0;
+
+      ctx.save();
+      ctx.translate(tab.x + nudgeX, tab.y + liftY);
+      ctx.scale(popScale, popScale);
+      ctx.rotate(shakeRot);
+
+      // ぷっくり折り返された上布団の角（ドッグイヤー風のふかふか布角つまみ）
+      ctx.fillStyle = 'rgba(70, 50, 20, 0.24)';
+      ctx.beginPath();
+      ctx.moveTo(-26, -24);
+      ctx.quadraticCurveTo(32, -26, 36, 26);
+      ctx.quadraticCurveTo(-10, 34, -26, -24);
+      ctx.closePath();
+      ctx.fill();
+
+      const earG = ctx.createLinearGradient(-24, -24, 32, 28);
+      earG.addColorStop(0, '#ffffff');
+      earG.addColorStop(0.6, '#fff3c4');
+      earG.addColorStop(1, '#ffd15c');
+      ctx.fillStyle = earG;
+      ctx.beginPath();
+      ctx.moveTo(-28, -26);
+      ctx.quadraticCurveTo(34, -28, 36, 26);
+      ctx.quadraticCurveTo(-12, 32, -28, -26);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#e59e1a';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // 角つまみの中の優しい方向シェブロン図形（文字ではない図形アイコン）
+      const dir = cover < 0.55 ? 1 : -1;
+      ctx.strokeStyle = '#8c4b00';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      [-4, 6].forEach(ox => {
+        ctx.beginPath();
+        ctx.moveTo(ox - dir * 5, -5);
+        ctx.lineTo(ox + dir * 5, 2);
+        ctx.lineTo(ox - dir * 5, 9);
+        ctx.stroke();
+      });
+
+      ctx.restore();
+    }
+  }
+
+  // 4. 窓から斜めに差す太陽光の白い光帯（干したての綺麗な寝具感を演出）
+  function drawWindowSunlightBeams() {
+    ctx.save();
+    // 斜め45度に差し込む2本の柔らかい白い太陽光バンド
+    const beams = [
+      { x0: -40, w0: 210, x1: 520, w1: 310, a: 0.20 },
+      { x0: 230, w0: 150, x1: 820, w1: 230, a: 0.15 }
+    ];
+    for (const bm of beams) {
+      const g = ctx.createLinearGradient(bm.x0, 60, bm.x1, 630);
+      g.addColorStop(0, `rgba(255, 255, 255, ${bm.a * 1.25})`);
+      g.addColorStop(0.55, `rgba(255, 254, 246, ${bm.a})`);
+      g.addColorStop(1, 'rgba(255, 252, 235, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(bm.x0, 60);
+      ctx.lineTo(bm.x0 + bm.w0, 60);
+      ctx.lineTo(bm.x1 + bm.w1, 640);
+      ctx.lineTo(bm.x1, 640);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 日差しの中でキラキラ舞う光の微粒子
+    for (const m of sunMotes) {
+      const twinkle = 0.3 + 0.45 * Math.sin(time * 2.6 + m.phase);
+      ctx.fillStyle = `rgba(255, 255, 245, ${twinkle})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 5. 右側の大鍋・おたま・湯気・最初の操作を示す点線の弧・木製まな板具材トレイ
+  function drawRightKitchenAndDottedGuide() {
+    // 木製カッティングボード作業台（下の白い陶器カレー皿と一目で区別できる温かい木目ボード）
+    ctx.save();
+    ctx.fillStyle = 'rgba(85, 50, 18, 0.22)';
+    roundRectPath(ctx, 908, 22, 276, 606, 28);
+    ctx.fill();
+
+    const boardG = ctx.createLinearGradient(904, 18, 1180, 624);
+    boardG.addColorStop(0, '#d8a165');
+    boardG.addColorStop(0.5, '#c78c4e');
+    boardG.addColorStop(1, '#b07539');
+    ctx.fillStyle = boardG;
+    roundRectPath(ctx, 904, 18, 276, 606, 28);
+    ctx.fill();
+    ctx.strokeStyle = '#8e5924';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // カレー大鍋
+    ctx.fillStyle = 'rgba(35, 18, 5, 0.32)';
+    ctx.beginPath(); ctx.arc(POT.x + 4, POT.y + 10, POT.r + 11, 0, Math.PI * 2); ctx.fill();
+
+    ctx.strokeStyle = '#2a2e35';
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    [-1, 1].forEach(side => {
+      ctx.beginPath();
+      ctx.arc(POT.x + side * (POT.r + 3), POT.y, 22, side === -1 ? Math.PI * 0.55 : -Math.PI * 0.45, side === -1 ? Math.PI * 1.45 : Math.PI * 0.45);
+      ctx.stroke();
+    });
+
+    const rimG = ctx.createRadialGradient(POT.x - 28, POT.y - 28, POT.r * 0.55, POT.x, POT.y, POT.r + 9);
+    rimG.addColorStop(0, '#505763');
+    rimG.addColorStop(0.8, '#282c34');
+    rimG.addColorStop(1, '#16181d');
+    ctx.fillStyle = rimG;
+    ctx.beginPath(); ctx.arc(POT.x, POT.y, POT.r + 8, 0, Math.PI * 2); ctx.fill();
+
+    // 鍋の中の濃厚茶色カレーと白い油クリームの渦ハイライト
+    const curryG = ctx.createRadialGradient(POT.x - 24, POT.y - 26, 12, POT.x, POT.y, POT.r - 4);
+    curryG.addColorStop(0, '#8d430a');
+    curryG.addColorStop(0.58, '#672d05');
+    curryG.addColorStop(1, '#481d02');
+    ctx.fillStyle = curryG;
+    ctx.beginPath(); ctx.arc(POT.x, POT.y, POT.r - 4, 0, Math.PI * 2); ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 248, 230, 0.45)';
+    ctx.lineWidth = 5.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(POT.x, POT.y, POT.r * 0.58, time * 0.45, time * 0.45 + Math.PI * 0.95);
+    ctx.stroke();
+
+    for (let i = 0; i < 5; i++) {
+      const a = time * 0.32 + i * ((Math.PI * 2) / 5);
+      const rad = 44 + Math.sin(time * 1.3 + i) * 12;
+      drawIngredient(ctx, i, POT.x + Math.cos(a) * rad, POT.y + Math.sin(a) * rad, 15.5, a * 0.7, 0.65);
+    }
+
+    for (const bb of potBubbles) {
+      ctx.fillStyle = '#783606';
+      ctx.beginPath(); ctx.arc(bb.x, bb.y, Math.max(1, bb.r), 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(245, 198, 110, 0.65)';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255, 250, 235, 0.78)';
+      ctx.beginPath(); ctx.arc(bb.x - bb.r * 0.28, bb.y - bb.r * 0.28, Math.max(0.8, bb.r * 0.26), 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 木製トレイの四角丸くぼみ具材ボタン（5種類・白いカレー皿と被らない木箱風デザイン）
+    for (const tr of TRAYS) {
+      ctx.fillStyle = 'rgba(70, 38, 10, 0.25)';
+      roundRectPath(ctx, tr.x - tr.w * 0.5 + 2, tr.y - tr.h * 0.5 + 4, tr.w, tr.h, 14);
+      ctx.fill();
+
+      const trayG = ctx.createLinearGradient(0, tr.y - tr.h * 0.5, 0, tr.y + tr.h * 0.5);
+      trayG.addColorStop(0, '#9f652e');
+      trayG.addColorStop(1, '#7e4c1d');
+      ctx.fillStyle = trayG;
+      roundRectPath(ctx, tr.x - tr.w * 0.5, tr.y - tr.h * 0.5, tr.w, tr.h, 14);
+      ctx.fill();
+      ctx.strokeStyle = '#e7b97e';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const wob = Math.sin(time * 2.2 + tr.type) * 0.06;
+      drawIngredient(ctx, tr.type, tr.x - 13, tr.y + 3, 17, -0.22 + wob, 0.0);
+      drawIngredient(ctx, tr.type, tr.x + 12, tr.y - 2, 19, 0.2 + wob, 0.0);
+    }
+    ctx.restore();
+
+    // 最初の操作誘導：カレーを盛る前は、鍋のおたまから布団中央への点線の弧を描画！
+    if (scoopCount === 0 && !ladle.dragging && !ladle.autoFly) {
+      drawInitialDottedArcGuide();
+    }
+
+    // 鍋とおたまから立ち上る湯気
+    if (!ladle.dragging && !ladle.autoFly) {
+      drawLadle();
+    }
+    ctx.save();
+    for (const st of potSteams) {
+      const u = st.age / st.dur;
+      const alpha = Math.sin(u * Math.PI) * 0.42;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.lineWidth = 6.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      const sy = st.y - u * 52;
+      ctx.moveTo(st.x, sy + 14);
+      ctx.quadraticCurveTo(st.x + Math.sin(u * 6) * 11, sy + 2, st.x + st.drift * u, sy - 12);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 鍋から布団への点線の弧アニメーション（文字ゼロの直感的な最初の一手ガイド）
+  function drawInitialDottedArcGuide() {
+    const sx = ladle.x - 18, sy = ladle.y + 4;
+    const tx = FX + FW * 0.54, ty = FY + FH * 0.48;
+    const cx = (sx + tx) * 0.5, cy = Math.min(sy, ty) - 135;
+
+    ctx.save();
+    const totalDots = 15;
+    const phase = (time * 1.4) % 1;
+    for (let i = 0; i < totalDots; i++) {
+      const u = (i + phase) / totalDots;
+      if (u > 0.98) continue;
+      const omt = 1 - u;
+      const px = omt * omt * sx + 2 * omt * u * cx + u * u * tx;
+      const py = omt * omt * sy + 2 * omt * u * cy + u * u * ty;
+      const alpha = Math.sin(u * Math.PI) * 0.88;
+      const r = 4.2 + Math.sin(u * Math.PI) * 2.4;
+
+      ctx.fillStyle = `rgba(130, 62, 8, ${alpha * 0.45})`;
+      ctx.beginPath(); ctx.arc(px + 1, py + 2, r + 1.2, 0, Math.PI * 2); ctx.fill();
+
+      ctx.fillStyle = `rgba(255, 248, 220, ${alpha})`;
+      ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 着地予定地点にふわっと脈動する柔らかな二重リング
+    const pulse = 0.5 + 0.5 * Math.sin(time * 4.5);
+    ctx.strokeStyle = `rgba(210, 146, 22, ${0.35 + pulse * 0.3})`;
+    ctx.lineWidth = 3.5;
+    ctx.setLineDash([8, 7]);
+    ctx.beginPath();
+    ctx.ellipse(tx, ty, 44 + pulse * 8, 34 + pulse * 6, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawLadle() {
+    const lx = ladle.x, ly = ladle.y;
+    ctx.save();
+    ctx.translate(lx, ly);
+    ctx.rotate(ladle.dragging ? -0.22 : 0.32);
+
+    ctx.fillStyle = 'rgba(35, 16, 4, 0.26)';
+    ctx.beginPath(); ctx.ellipse(4, 12, 43, 30, 0, 0, Math.PI * 2); ctx.fill();
+
+    // 柄
+    ctx.strokeStyle = '#d4dbe3';
+    ctx.lineWidth = 10;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(22, -12); ctx.lineTo(106, -86); ctx.stroke();
+    ctx.strokeStyle = '#d94e34';
+    ctx.lineWidth = 15;
+    ctx.beginPath(); ctx.moveTo(68, -53); ctx.lineTo(108, -88); ctx.stroke();
+
+    // ボウル
+    const bowlG = ctx.createRadialGradient(-10, -8, 5, 0, 0, 43);
+    bowlG.addColorStop(0, '#f2f6fa');
+    bowlG.addColorStop(0.7, '#b5bfc9');
+    bowlG.addColorStop(1, '#757f8b');
+    ctx.fillStyle = bowlG;
+    ctx.beginPath(); ctx.ellipse(0, 0, 43, 30, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#5e6772';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // お玉の中の濃厚カレーと白い油ハイライト
+    const hasCurry = ladle.loaded || (!ladle.dragging && !ladle.autoFly);
+    if (hasCurry) {
+      const cg = ctx.createRadialGradient(-8, -6, 4, 0, 0, 36);
+      cg.addColorStop(0, '#873f08');
+      cg.addColorStop(0.7, '#5f2804');
+      cg.addColorStop(1, '#471c02');
+      ctx.fillStyle = cg;
+      ctx.beginPath(); ctx.ellipse(0, 1, 36, 23, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 250, 236, 0.72)';
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.ellipse(-4, -2, 20, 11, -0.15, -2.5, -1.0);
+      ctx.stroke();
+
+      if (ladle.loaded && ladle.items.length > 0) {
+        for (let i = 0; i < Math.min(2, ladle.items.length); i++) {
+          const it = ladle.items[i];
+          drawIngredient(ctx, it.type, (i === 0 ? -10 : 11), (i === 0 ? -2 : 4), 14.5, it.rot, 0.55);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // 6. 下部の5枚の「白いカレー皿（ご飯の山つき）」具材受け皿描画
+  function drawBottomCurryRicePlates() {
+    for (let i = 0; i < 5; i++) {
+      const pl = PLATES[i];
+      const bounceY = Math.sin(pl.bounceTilt * Math.PI) * 5;
+
+      ctx.save();
+      ctx.translate(pl.x, pl.y + bounceY);
+
+      // 白い陶器オーバルカレー皿の落ち影
+      ctx.fillStyle = 'rgba(68, 42, 14, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(3, 8, pl.rx + 2, pl.ry + 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 白磁器のリム外周
+      const rimG = ctx.createLinearGradient(0, -pl.ry, 0, pl.ry);
+      rimG.addColorStop(0, '#ffffff');
+      rimG.addColorStop(0.65, '#f7f9fc');
+      rimG.addColorStop(1, '#dce3ee');
+      ctx.fillStyle = rimG;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pl.rx, pl.ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#c2ccd9';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // カレー皿らしい上品な紺青のダブルリムライン
+      ctx.strokeStyle = 'rgba(54, 102, 172, 0.55)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pl.rx - 7, pl.ry - 5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pl.rx - 11, pl.ry - 8, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // お皿の内側のくぼみ（ウェル）
+      const wellG = ctx.createRadialGradient(-10, -8, 10, 0, 0, pl.rx * 0.82);
+      wellG.addColorStop(0, '#edf1f7');
+      wellG.addColorStop(0.7, '#f9fbff');
+      wellG.addColorStop(1, '#e3e9f2');
+      ctx.fillStyle = wellG;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, pl.rx - 17, pl.ry - 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 右半分に広がる2層カレールー（具材が着地するたびにたっぷり増える）
+      const rouxScale = 0.45 + pl.rouxAmt * 0.55;
+      const rouxLobes = makeLobes(10, i * 2.1 + 1, 0.14);
+      drawTwoLayerCurryMass(ctx, 20, 6, 56 * rouxScale, 32 * rouxScale, rouxLobes, 0.96, i + 1, true);
+
+      // 左半分にこんもり盛られた「ふっくら白いご飯の山」！
+      ctx.save();
+      ctx.translate(-38, 4);
+      // ご飯の山の落ち影
+      ctx.fillStyle = 'rgba(90, 75, 55, 0.18)';
+      ctx.beginPath(); ctx.ellipse(2, 8, 44, 25, 0, 0, Math.PI * 2); ctx.fill();
+
+      // ふっくらドーム型のご飯シルエット（お米の粒感バンプ付き）
+      ctx.beginPath();
+      ctx.moveTo(-42, 8);
+      ctx.bezierCurveTo(-44, -18, -22, -32, 0, -32);
+      ctx.bezierCurveTo(22, -32, 44, -16, 42, 8);
+      ctx.quadraticCurveTo(0, 24, -42, 8);
+      ctx.closePath();
+      const riceG = ctx.createRadialGradient(-10, -14, 4, 0, 0, 46);
+      riceG.addColorStop(0, '#ffffff');
+      riceG.addColorStop(0.68, '#fbfaf5');
+      riceG.addColorStop(1, '#e5e2d7');
+      ctx.fillStyle = riceG;
+      ctx.fill();
+      ctx.strokeStyle = '#d5d1c4';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      // ふっくらお米粒の立体ハイライト粒
+      ctx.fillStyle = '#ffffff';
+      [[-14, -14, 0.3], [-2, -20, -0.2], [10, -12, 0.5], [-20, -2, -0.4], [4, -4, 0.1], [18, -2, 0.4]].forEach(([gx, gy, gr]) => {
+        ctx.save();
+        ctx.translate(gx, gy);
+        ctx.rotate(gr);
+        ctx.beginPath(); ctx.ellipse(0, 0, 5.2, 2.6, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(195, 190, 176, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      });
+      ctx.restore();
+
+      // 空のときでもどのお皿か一目で分かる絵皿ワンポイント（1個目の具材サイン）
+      if (platePiles[i].length === 0) {
+        ctx.save();
+        ctx.globalAlpha = 0.48;
+        drawIngredient(ctx, i, 26, 4, 17, 0, 0.2);
+        ctx.restore();
+      }
+
+      ctx.restore();
+
+      // 着地して跳ね、山盛りに積み上がった実物大の具材たちを描画（最大30個）
+      const pile = platePiles[i];
+      for (let k = 0; k < pile.length; k++) {
+        const it = pile[k];
+        drawIngredient(ctx, i, it.x, it.y + bounceY, 17, it.rot, 0.35);
+      }
+    }
+  }
+
+  // 7. 縁の弾けエフェクト・飛沫・放物線飛行＆バウンド中の具材・ドラッグ中のお玉
+  function drawActiveEffectsAndDrags() {
+    // 川が縁に届いた瞬間のぷくっ＆ポンッ衝撃リング
+    for (const eb of edgeBursts) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 245, 210, ${eb.alpha * 0.9})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(eb.x, eb.y, Math.max(2, eb.r), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // とろみのある2層カレー飛沫雫
+    for (const sp of splatDrops) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(212, 152, 22, 0.52)';
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, sp.r * 1.35, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#5f2804';
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255, 250, 235, 0.65)';
+      ctx.beginPath(); ctx.arc(sp.x - sp.r * 0.28, sp.y - sp.r * 0.28, Math.max(1.2, sp.r * 0.26), 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // 放物線を描いて弾け飛び、下の白いカレー皿に着地して跳ねる具材！
+    for (const ing of flyingIngs) {
+      // 飛行中の放物線影
+      const u = Math.min(1, ing.t);
+      const groundY = ing.sy + (ing.ty - ing.sy) * u;
+      ctx.fillStyle = 'rgba(50, 25, 5, 0.18)';
+      ctx.beginPath();
+      ctx.ellipse(ing.x, groundY + 10, 14, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const scale = (ing.phase === 'toPlate' || ing.phase === 'toChain')
+        ? 1.15 + Math.sin(u * Math.PI) * 0.25
+        : 1.0;
+      drawIngredient(ctx, ing.type, ing.x, ing.y, 19.5 * scale, ing.rot, 0.6);
+    }
+
+    // 直接ドラッグ中の具材
+    if (dragIng) {
+      drawIngredient(ctx, dragIng.type, dragIng.x, dragIng.y - 10, 25, Math.sin(time * 8) * 0.15, 0.35);
+    }
+
+    // ドラッグ中または自動アシスト飛行中のお玉を最前面に描画
+    if (ladle.dragging || ladle.autoFly) {
+      drawLadle();
+    }
+  }
+
+  // ==================== メインループ ====================
+  let lastTS = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTS) / 1000));
+    lastTS = ts;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
