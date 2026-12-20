@@ -1,0 +1,2971 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>ドミノを 1こだけ ぬく</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #e9cfa8;
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. 固定シード疑似乱数生成器 (mulberry32)
+  // =========================================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // =========================================================================
+  // 2. 論理座標系・Canvas初期化・オフスクリーン背景キャッシュ
+  // =========================================================================
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const LOGICAL_W = 1280;
+  const LOGICAL_H = 880;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  const bgCanvas = document.createElement('canvas');
+  const bgCtx = bgCanvas.getContext('2d');
+
+  function buildBackgroundCache() {
+    bgCanvas.width = LOGICAL_W + 400;
+    bgCanvas.height = LOGICAL_H + 400;
+    const ox = 200;
+    const oy = 200;
+    const w = bgCanvas.width;
+    const h = bgCanvas.height;
+
+    // あたたかい木目フローリングのベース
+    const baseGrad = bgCtx.createLinearGradient(0, 0, 0, h);
+    baseGrad.addColorStop(0, '#f3dec0');
+    baseGrad.addColorStop(0.5, '#ebd0aa');
+    baseGrad.addColorStop(1, '#dfc095');
+    bgCtx.fillStyle = baseGrad;
+    bgCtx.fillRect(0, 0, w, h);
+
+    const rng = mulberry32(20261220);
+    const plankH = 74;
+    const rows = Math.ceil(h / plankH);
+
+    for (let r = 0; r < rows; r++) {
+      const py = r * plankH;
+      let px = -((r % 3) * 140);
+      while (px < w) {
+        const pw = 240 + Math.floor(rng() * 160);
+        const shade = (rng() - 0.5) * 14;
+        const cr = Math.min(255, Math.max(0, 238 + shade));
+        const cg = Math.min(255, Math.max(0, 211 + shade * 0.9));
+        const cb = Math.min(255, Math.max(0, 173 + shade * 0.8));
+        bgCtx.fillStyle = `rgb(${cr|0},${cg|0},${cb|0})`;
+        bgCtx.fillRect(px, py, pw, plankH);
+
+        // やわらかい木目ライン
+        bgCtx.strokeStyle = 'rgba(175, 132, 85, 0.11)';
+        bgCtx.lineWidth = 1.4;
+        for (let g = 0; g < 3; g++) {
+          const gy = py + 14 + g * 21 + (rng() - 0.5) * 8;
+          bgCtx.beginPath();
+          bgCtx.moveTo(px + 6, gy);
+          bgCtx.bezierCurveTo(
+            px + pw * 0.33, gy + (rng() - 0.5) * 10,
+            px + pw * 0.66, gy + (rng() - 0.5) * 10,
+            px + pw - 6, gy
+          );
+          bgCtx.stroke();
+        }
+
+        // 板の継ぎ目
+        bgCtx.strokeStyle = 'rgba(155, 112, 68, 0.22)';
+        bgCtx.lineWidth = 1.5;
+        bgCtx.strokeRect(px + 0.5, py + 0.5, pw, plankH);
+        px += pw;
+      }
+    }
+
+    // パステル調のあたたかいプレイマット（メインステージ中央）
+    const matX = ox + 54;
+    const matY = oy + 32;
+    const matW = LOGICAL_W - 108;
+    const matH = 668;
+    const matR = 38;
+
+    // マットの落ち影
+    bgCtx.fillStyle = 'rgba(130, 88, 45, 0.18)';
+    roundRectPath(bgCtx, matX + 4, matY + 8, matW, matH, matR);
+    bgCtx.fill();
+
+    // マット外枠パイピング
+    bgCtx.fillStyle = '#f9efe0';
+    roundRectPath(bgCtx, matX, matY, matW, matH, matR);
+    bgCtx.fill();
+
+    // マット内面グラデーション
+    const matGrad = bgCtx.createRadialGradient(
+      ox + LOGICAL_W * 0.48, oy + 340, 60,
+      ox + LOGICAL_W * 0.5, oy + 360, 680
+    );
+    matGrad.addColorStop(0, '#fffcf5');
+    matGrad.addColorStop(0.7, '#fbf3e4');
+    matGrad.addColorStop(1, '#f3e6cf');
+    bgCtx.fillStyle = matGrad;
+    roundRectPath(bgCtx, matX + 8, matY + 8, matW - 16, matH - 16, matR - 6);
+    bgCtx.fill();
+
+    // マットの可愛いステッチ点線
+    bgCtx.save();
+    bgCtx.strokeStyle = 'rgba(214, 184, 144, 0.65)';
+    bgCtx.lineWidth = 2.2;
+    bgCtx.setLineDash([9, 9]);
+    roundRectPath(bgCtx, matX + 18, matY + 18, matW - 36, matH - 36, matR - 12);
+    bgCtx.stroke();
+    bgCtx.restore();
+
+    // 窓から差し込むやわらかい斜めの陽だまり
+    const sunGrad = bgCtx.createLinearGradient(ox + 80, oy, ox + 760, oy + 620);
+    sunGrad.addColorStop(0, 'rgba(255, 252, 235, 0.28)');
+    sunGrad.addColorStop(0.5, 'rgba(255, 250, 225, 0.11)');
+    sunGrad.addColorStop(1, 'rgba(255, 250, 225, 0)');
+    bgCtx.fillStyle = sunGrad;
+    bgCtx.beginPath();
+    bgCtx.moveTo(ox + 60, oy);
+    bgCtx.lineTo(ox + 520, oy);
+    bgCtx.lineTo(ox + 920, oy + 720);
+    bgCtx.lineTo(ox + 300, oy + 720);
+    bgCtx.closePath();
+    bgCtx.fill();
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function resizeCanvas() {
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(ww * dpr);
+    canvas.height = Math.round(wh * dpr);
+
+    const scaleX = ww / LOGICAL_W;
+    const scaleY = wh / LOGICAL_H;
+    viewScale = Math.min(scaleX, scaleY);
+    viewOffsetX = (ww - LOGICAL_W * viewScale) * 0.5;
+    viewOffsetY = (wh - LOGICAL_H * viewScale) * 0.5;
+  }
+
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+  window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 80));
+
+  // ジェスチャー・スクロール・メニュー無効化
+  window.addEventListener('contextmenu', e => e.preventDefault(), { passive: false });
+  window.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
+  window.addEventListener('gesturechange', e => e.preventDefault(), { passive: false });
+  window.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+  // =========================================================================
+  // 3. WebAudio API プロシージャルサウンドエンジン
+  // =========================================================================
+  const Sound = (() => {
+    let actx = null;
+    let masterGain = null;
+    let noiseBuffer = null;
+    let lastClackTime = 0;
+    let lastHoverTickTime = 0;
+    let lastRearrangeTime = 0;
+    let unlocked = false;
+
+    const PENTA_FREQS = [
+      523.25, 587.33, 659.25, 783.99, 880.00,
+      1046.50, 1174.66, 1318.51, 1567.98, 1760.00
+    ];
+
+    function init() {
+      if (!actx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        actx = new AudioCtx();
+        masterGain = actx.createGain();
+        masterGain.gain.value = 0.55;
+        masterGain.connect(actx.destination);
+
+        // 1秒分のノイズバッファを事前生成
+        const len = actx.sampleRate;
+        noiseBuffer = actx.createBuffer(1, len, actx.sampleRate);
+        const data = noiseBuffer.getChannelData(0);
+        const rng = mulberry32(98765);
+        for (let i = 0; i < len; i++) {
+          data[i] = rng() * 2 - 1;
+        }
+      }
+      if (actx.state === 'suspended') {
+        actx.resume();
+      }
+      if (!unlocked && actx) {
+        const buf = actx.createBuffer(1, 1, 22050);
+        const src = actx.createBufferSource();
+        src.buffer = buf;
+        src.connect(masterGain);
+        src.start(0);
+        src.onended = () => src.disconnect();
+        unlocked = true;
+      }
+    }
+
+    function ready() {
+      return actx && actx.state === 'running';
+    }
+
+    // ドミノ連鎖音（進行度に応じて少しずつピッチが上がる軽快な木の音）
+    function playDominoClack(progressRatio) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      if (now - lastClackTime < 0.021) return;
+      lastClackTime = now;
+
+      const prog = Math.max(0, Math.min(1, progressRatio));
+      const baseFreq = 500 + prog * 540;
+
+      // 1. 木片が触れ合うバンドパスノイズ
+      const nSrc = actx.createBufferSource();
+      nSrc.buffer = noiseBuffer;
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1350 + prog * 950, now);
+      bp.Q.value = 3.2;
+
+      const nGain = actx.createGain();
+      nGain.gain.setValueAtTime(0.22, now);
+      nGain.gain.exponentialRampToValueAtTime(0.002, now + 0.022);
+
+      nSrc.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(masterGain);
+      const offset = (prog * 0.43) % 0.8;
+      nSrc.start(now, offset, 0.026);
+
+      // 2. 木のぬくもりのあるピッチ付きクリック
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(baseFreq * 1.32, now);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.78, now + 0.032);
+
+      const oGain = actx.createGain();
+      oGain.gain.setValueAtTime(0.24, now);
+      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.036);
+
+      osc.connect(oGain);
+      oGain.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.038);
+
+      osc.onended = () => {
+        osc.disconnect();
+        oGain.disconnect();
+        nSrc.disconnect();
+        bp.disconnect();
+        nGain.disconnect();
+      };
+    }
+
+    // ドミノに指が触れた音（やさしい木のタップ「コッ」）
+    function playTouchTick(pitchScale = 1.0) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      if (now - lastHoverTickTime < 0.045) return;
+      lastHoverTickTime = now;
+
+      const osc = actx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660 * pitchScale, now);
+      osc.frequency.exponentialRampToValueAtTime(390 * pitchScale, now + 0.035);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.18, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.038);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.04);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+    }
+
+    // ドミノをスポッと抜いた音
+    function playPluck(isBonus) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+
+      // コルク抜き・バブル風の丸いピッチ上昇「スポッ！」
+      const osc = actx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(310, now);
+      osc.frequency.exponentialRampToValueAtTime(1020, now + 0.085);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.02, now);
+      g.gain.linearRampToValueAtTime(0.36, now + 0.022);
+      g.gain.exponentialRampToValueAtTime(0.002, now + 0.11);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.12);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+
+      // ポンッのアタック補助音
+      const pop = actx.createOscillator();
+      pop.type = 'triangle';
+      pop.frequency.setValueAtTime(760, now + 0.055);
+      pop.frequency.exponentialRampToValueAtTime(1320, now + 0.11);
+      const pg = actx.createGain();
+      pg.gain.setValueAtTime(0.2, now + 0.055);
+      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.125);
+      pop.connect(pg);
+      pg.connect(masterGain);
+      pop.start(now + 0.055);
+      pop.stop(now + 0.13);
+      pop.onended = () => { pop.disconnect(); pg.disconnect(); };
+
+      if (isBonus) {
+        // ギリギリ抜き・ボーナス時のキラッ音
+        const notes = [1046.5, 1318.5, 1568.0];
+        notes.forEach((f, idx) => {
+          const t0 = now + 0.05 + idx * 0.038;
+          const bo = actx.createOscillator();
+          bo.type = 'sine';
+          bo.frequency.setValueAtTime(f, t0);
+          const bg = actx.createGain();
+          bg.gain.setValueAtTime(0.14, t0);
+          bg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.18);
+          bo.connect(bg);
+          bg.connect(masterGain);
+          bo.start(t0);
+          bo.stop(t0 + 0.19);
+          bo.onended = () => { bo.disconnect(); bg.disconnect(); };
+        });
+      }
+    }
+
+    // 空振りして床にペタンと倒れ切る単音「パタッ……コツン」
+    function playFlatFall() {
+      if (!ready()) return;
+      const now = actx.currentTime;
+
+      // 乾いた木が床に落ちる「コツン」
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(310, now);
+      osc.frequency.exponentialRampToValueAtTime(142, now + 0.068);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.35, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.09);
+
+      const nSrc = actx.createBufferSource();
+      nSrc.buffer = noiseBuffer;
+      const lp = actx.createBiquadFilter();
+      lp.type = 'bandpass';
+      lp.frequency.setValueAtTime(760, now);
+      lp.Q.value = 2.4;
+      const ng = actx.createGain();
+      ng.gain.setValueAtTime(0.24, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+
+      nSrc.connect(lp);
+      lp.connect(ng);
+      ng.connect(masterGain);
+      nSrc.start(now, 0.1, 0.05);
+
+      osc.onended = () => {
+        osc.disconnect();
+        g.disconnect();
+        nSrc.disconnect();
+        lp.disconnect();
+        ng.disconnect();
+      };
+    }
+
+    // ロボットが先頭を押す音「キュルキュル…ピッ！」
+    function playRobotPush() {
+      if (!ready()) return;
+      const now = actx.currentTime;
+
+      // ゼンマイのキュルキュル3連クリック
+      for (let i = 0; i < 3; i++) {
+        const t = now + i * 0.048;
+        const o = actx.createOscillator();
+        o.type = 'triangle';
+        o.frequency.setValueAtTime(520 + i * 95, t);
+        o.frequency.exponentialRampToValueAtTime(340, t + 0.03);
+        const g = actx.createGain();
+        g.gain.setValueAtTime(0.14, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.034);
+        o.connect(g);
+        g.connect(masterGain);
+        o.start(t);
+        o.stop(t + 0.036);
+        o.onended = () => { o.disconnect(); g.disconnect(); };
+      }
+
+      // 可愛い掛け声チャイム「ピッ！」
+      const t2 = now + 0.16;
+      const p = actx.createOscillator();
+      p.type = 'sine';
+      p.frequency.setValueAtTime(880, t2);
+      p.frequency.exponentialRampToValueAtTime(1174.66, t2 + 0.065);
+      const pg = actx.createGain();
+      pg.gain.setValueAtTime(0.22, t2);
+      pg.gain.exponentialRampToValueAtTime(0.001, t2 + 0.14);
+      p.connect(pg);
+      pg.connect(masterGain);
+      p.start(t2);
+      p.stop(t2 + 0.15);
+      p.onended = () => { p.disconnect(); pg.disconnect(); };
+    }
+
+    // ロボットがずっこける音「ホワワ〜ン…／ポヨヨ〜ン」
+    function playRobotZuko(isBigBonus) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      const dur = isBigBonus ? 0.68 : 0.54;
+
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(isBigBonus ? 580 : 490, now);
+      osc.frequency.exponentialRampToValueAtTime(185, now + dur);
+
+      // コミカルなビブラートLFO
+      const lfo = actx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(isBigBonus ? 13 : 9.5, now);
+      const lfoGain = actx.createGain();
+      lfoGain.gain.setValueAtTime(24, now);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.frequency);
+
+      const lp = actx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(1200, now);
+      lp.frequency.exponentialRampToValueAtTime(450, now + dur);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.01, now);
+      g.gain.linearRampToValueAtTime(0.28, now + 0.04);
+      g.gain.setValueAtTime(0.25, now + dur * 0.55);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(masterGain);
+
+      lfo.start(now);
+      osc.start(now);
+      lfo.stop(now + dur + 0.02);
+      osc.stop(now + dur + 0.02);
+
+      osc.onended = () => {
+        lfo.disconnect();
+        lfoGain.disconnect();
+        osc.disconnect();
+        lp.disconnect();
+        g.disconnect();
+      };
+    }
+
+    // 全部倒れきったときの明るい木琴アルペジオ
+    function playAllClearFanfare() {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      const notes = [523.25, 659.25, 783.99, 880.00, 1046.50, 1318.51];
+      notes.forEach((freq, i) => {
+        const t = now + i * 0.072;
+        playMarimbaNote(freq, t, 0.22, 0.32);
+      });
+    }
+
+    // マリンバ／オルゴール音単音ヘルパー
+    function playMarimbaNote(freq, startTime, volume, duration) {
+      const osc = actx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, startTime);
+
+      const overtone = actx.createOscillator();
+      overtone.type = 'triangle';
+      overtone.frequency.setValueAtTime(freq * 3.0, startTime);
+
+      const g1 = actx.createGain();
+      g1.gain.setValueAtTime(volume, startTime);
+      g1.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+      const g2 = actx.createGain();
+      g2.gain.setValueAtTime(volume * 0.22, startTime);
+      g2.gain.exponentialRampToValueAtTime(0.001, startTime + duration * 0.28);
+
+      osc.connect(g1);
+      g1.connect(masterGain);
+      overtone.connect(g2);
+      g2.connect(masterGain);
+
+      osc.start(startTime);
+      overtone.start(startTime);
+      osc.stop(startTime + duration + 0.02);
+      overtone.stop(startTime + duration * 0.3 + 0.02);
+
+      osc.onended = () => { osc.disconnect(); g1.disconnect(); };
+      overtone.onended = () => { overtone.disconnect(); g2.disconnect(); };
+    }
+
+    // コレクション棚に収まったときの「カチャン♪」
+    function playTrayLand(slotIndex, isBonus) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      const freq = PENTA_FREQS[slotIndex % PENTA_FREQS.length];
+      playMarimbaNote(freq, now, 0.26, 0.34);
+      if (isBonus) {
+        const freq2 = PENTA_FREQS[(slotIndex + 2) % PENTA_FREQS.length];
+        playMarimbaNote(freq2, now + 0.075, 0.22, 0.38);
+      }
+    }
+
+    // コレクション棚を指でなぞったときのペンタトニック音
+    function playTrayChime(slotIndex) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      const idx = Math.max(0, slotIndex) % PENTA_FREQS.length;
+      playMarimbaNote(PENTA_FREQS[idx], now, 0.22, 0.28);
+    }
+
+    // 次の模様へ整列するときの軽いウッドブロック連打音「シャララララッ！」
+    function playRearrangeTick(ratio) {
+      if (!ready()) return;
+      const now = actx.currentTime;
+      if (now - lastRearrangeTime < 0.048) return;
+      lastRearrangeTime = now;
+
+      const freq = 580 + ratio * 420;
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.72, now + 0.028);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.14, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.035);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+    }
+
+    return {
+      init,
+      playDominoClack,
+      playTouchTick,
+      playPluck,
+      playFlatFall,
+      playRobotPush,
+      playRobotZuko,
+      playAllClearFanfare,
+      playTrayLand,
+      playTrayChime,
+      playRearrangeTick
+    };
+  })();
+
+  // =========================================================================
+  // 4. 全8種類のステージコース幾何生成器（等間隔アーク長サンプリング）
+  // =========================================================================
+  function catmullRom(p0, p1, p2, p3, t) {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return {
+      x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t +
+        (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+        (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+      y: 0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t +
+        (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+        (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3)
+    };
+  }
+
+  function evalClosedSpline(ctrl, u) {
+    const n = ctrl.length;
+    const uu = ((u % 1) + 1) % 1;
+    const f = uu * n;
+    const i = Math.floor(f) % n;
+    const t = f - Math.floor(f);
+    const p0 = ctrl[(i - 1 + n) % n];
+    const p1 = ctrl[i];
+    const p2 = ctrl[(i + 1) % n];
+    const p3 = ctrl[(i + 2) % n];
+    return catmullRom(p0, p1, p2, p3, t);
+  }
+
+  function smoothPolyline(pts, radius, passes) {
+    let src = pts;
+    const n = src.length;
+    for (let p = 0; p < passes; p++) {
+      const dst = new Array(n);
+      for (let i = 0; i < n; i++) {
+        let sx = 0, sy = 0, wSum = 0;
+        for (let k = -radius; k <= radius; k++) {
+          const idx = Math.max(0, Math.min(n - 1, i + k));
+          const w = radius + 1 - Math.abs(k);
+          sx += src[idx].x * w;
+          sy += src[idx].y * w;
+          wSum += w;
+        }
+        dst[i] = { x: sx / wSum, y: sy / wSum };
+      }
+      src = dst;
+    }
+    return src;
+  }
+
+  function resampleUniform(rawPts, count, bounds) {
+    // 1. 滑らかに平滑化して急カーブの折れを防止
+    let pts = smoothPolyline(rawPts, 14, 3);
+
+    // 2. ステージ領域に美しく収まるようバウンディング正規化
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i].x < minX) minX = pts[i].x;
+      if (pts[i].x > maxX) maxX = pts[i].x;
+      if (pts[i].y < minY) minY = pts[i].y;
+      if (pts[i].y > maxY) maxY = pts[i].y;
+    }
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    const scale = Math.min(bounds.w / bw, bounds.h / bh);
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+
+    for (let i = 0; i < pts.length; i++) {
+      pts[i] = {
+        x: bounds.cx + (pts[i].x - cx) * scale,
+        y: bounds.cy + (pts[i].y - cy) * scale
+      };
+    }
+
+    // 3. 累積アーク長テーブルを作成
+    const n = pts.length;
+    const cum = new Float64Array(n);
+    cum[0] = 0;
+    for (let i = 1; i < n; i++) {
+      const dx = pts[i].x - pts[i - 1].x;
+      const dy = pts[i].y - pts[i - 1].y;
+      cum[i] = cum[i - 1] + Math.hypot(dx, dy);
+    }
+    const totalLen = cum[n - 1];
+
+    // 4. 等間隔アーク長サンプリング
+    const out = new Array(count);
+    let seg = 0;
+    for (let k = 0; k < count; k++) {
+      const targetS = (k / (count - 1)) * totalLen;
+      while (seg < n - 2 && cum[seg + 1] < targetS) {
+        seg++;
+      }
+      const segLen = Math.max(1e-6, cum[seg + 1] - cum[seg]);
+      const t = Math.max(0, Math.min(1, (targetS - cum[seg]) / segLen));
+      out[k] = {
+        x: pts[seg].x + (pts[seg + 1].x - pts[seg].x) * t,
+        y: pts[seg].y + (pts[seg + 1].y - pts[seg].y) * t,
+        angle: 0
+      };
+    }
+
+    // 5. 前後の点から滑らかな進行方向角度を算出
+    for (let k = 0; k < count; k++) {
+      const i0 = Math.max(0, k - 2);
+      const i1 = Math.min(count - 1, k + 2);
+      out[k].angle = Math.atan2(out[i1].y - out[i0].y, out[i1].x - out[i0].x);
+    }
+    return out;
+  }
+
+  function generateCoursePoints(stageType) {
+    const SAMPLES = 3200;
+    const raw = [];
+    let targetCount = 240;
+    let bounds = { cx: 650, cy: 366, w: 940, h: 525 };
+
+    switch (stageType % 8) {
+      case 0: {
+        // 1. おおきなうずまき（約240個）
+        targetCount = 240;
+        const turns = 3.15;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const theta = -Math.PI * 0.78 + t * turns * Math.PI * 2;
+          const r = 1.0 - 0.83 * Math.pow(t, 0.88);
+          raw.push({
+            x: Math.cos(theta) * 465 * r,
+            y: Math.sin(theta) * 258 * r
+          });
+        }
+        break;
+      }
+
+      case 1: {
+        // 2. にじのなみなみロード（約260個）
+        targetCount = 260;
+        bounds = { cx: 652, cy: 366, w: 930, h: 520 };
+        const rows = 5;
+        const rowGap = 115;
+        const halfW = 355;
+        const ptsPerSeg = 480;
+        const ptsPerTurn = 180;
+
+        for (let r = 0; r < rows; r++) {
+          const yBase = (r - (rows - 1) * 0.5) * rowGap;
+          const dir = (r % 2 === 0) ? 1 : -1;
+          for (let j = 0; j < ptsPerSeg; j++) {
+            const u = j / (ptsPerSeg - 1);
+            const x = -dir * halfW + dir * (2 * halfW) * u;
+            const wave = Math.sin(u * Math.PI * 3) * 22 * Math.sin(u * Math.PI);
+            raw.push({ x, y: yBase - wave * dir });
+          }
+          if (r < rows - 1) {
+            const turnCx = dir * halfW;
+            const turnCy = yBase + rowGap * 0.5;
+            const rad = rowGap * 0.5;
+            for (let j = 1; j < ptsPerTurn; j++) {
+              const u = j / ptsPerTurn;
+              const ang = -Math.PI * 0.5 + dir * u * Math.PI;
+              raw.push({
+                x: turnCx + Math.cos(ang) * rad * 1.12,
+                y: turnCy + Math.sin(ang) * rad
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 2: {
+        // 3. おほしさま一筆書き（約250個）
+        targetCount = 250;
+        bounds = { cx: 650, cy: 366, w: 880, h: 530 };
+        const turns = 1.96;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const theta = -Math.PI * 0.5 + t * turns * Math.PI * 2;
+          const star = 0.82 * Math.cos(5 * (theta + Math.PI * 0.5)) +
+                       0.18 * Math.cos(10 * (theta + Math.PI * 0.5));
+          const rBase = 210 + 78 * star;
+          const scale = 1.0 - 0.45 * t;
+          raw.push({
+            x: Math.cos(theta) * rBase * 1.38 * scale,
+            y: Math.sin(theta) * rBase * 0.96 * scale
+          });
+        }
+        break;
+      }
+
+      case 3: {
+        // 4. ちょうちょの羽（約280個）
+        targetCount = 280;
+        bounds = { cx: 650, cy: 368, w: 940, h: 530 };
+        // 16方向の極座標半径による美しい左右対称バタフライ閉曲線
+        const radii = [
+          92,   // 90°  真下（胴体くびれ）
+          225,  // 67.5° 右後翅の下
+          275,  // 45°   右後翅の膨らみ
+          240,  // 22.5° 右後翅の外
+          172,  // 0°    前翅と後翅のくびれ
+          345,  // -22.5° 右前翅の張り出し
+          360,  // -45°   右前翅の先端
+          235,  // -67.5° 右前翅の上辺
+          90,   // -90°   真上（頭部くびれ）
+          235,  // -112.5° 左前翅の上辺
+          360,  // -135°   左前翅の先端
+          345,  // -157.5° 左前翅の張り出し
+          172,  // 180°    前翅と後翅のくびれ
+          240,  // 157.5°  左後翅の外
+          275,  // 135°    左後翅の膨らみ
+          225   // 112.5°  左後翅の下
+        ];
+        const ctrl = radii.map((r, idx) => {
+          const ang = Math.PI * 0.5 - (idx / radii.length) * Math.PI * 2;
+          return {
+            x: Math.cos(ang) * r * 1.24,
+            y: Math.sin(ang) * r * 0.88
+          };
+        });
+        const turns = 1.92;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const p = evalClosedSpline(ctrl, t * turns + 0.12);
+          const s = 1.0 - 0.47 * t;
+          raw.push({ x: p.x * s, y: p.y * s });
+        }
+        break;
+      }
+
+      case 4: {
+        // 5. おしろと王冠（約300個）
+        targetCount = 300;
+        bounds = { cx: 650, cy: 366, w: 940, h: 525 };
+        // お城の塔と5つの王冠ピークを持つ左右対称シルエット
+        const crownCtrl = [
+          { x: 0,    y: 220 },
+          { x: 210,  y: 216 },
+          { x: 385,  y: 190 },
+          { x: 365,  y: 55 },
+          { x: 440,  y: -135 },
+          { x: 265,  y: -18 },
+          { x: 215,  y: -215 },
+          { x: 96,   y: -48 },
+          { x: 0,    y: -250 },
+          { x: -96,  y: -48 },
+          { x: -215, y: -215 },
+          { x: -265, y: -18 },
+          { x: -440, y: -135 },
+          { x: -365, y: 55 },
+          { x: -385, y: 190 },
+          { x: -210, y: 216 }
+        ];
+        const turns = 1.86;
+        const centerY = 30;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const p = evalClosedSpline(crownCtrl, t * turns + 0.08);
+          const s = 1.0 - 0.44 * t;
+          raw.push({
+            x: p.x * s,
+            y: centerY + (p.y - centerY) * s
+          });
+        }
+        break;
+      }
+
+      case 5: {
+        // 6. おおきなハートリボン（約270個）
+        targetCount = 270;
+        bounds = { cx: 650, cy: 368, w: 910, h: 530 };
+        // 左下のくるんリボンから二重ハートへ繋がる一筆書き
+        const ribbonPts = 520;
+        for (let i = 0; i < ribbonPts; i++) {
+          const u = i / ribbonPts;
+          const ang = Math.PI * 1.35 - u * Math.PI * 1.65;
+          const rad = 52 + u * 44;
+          const cx = -305 + u * 165;
+          const cy = 148 + u * 58;
+          raw.push({
+            x: cx + Math.cos(ang) * rad * 1.15,
+            y: cy + Math.sin(ang) * rad * 0.88
+          });
+        }
+        // 二重ハート曲線（t: 0 -> 1 で約1.92周しながら内側ハートへ）
+        const heartSamples = SAMPLES - ribbonPts;
+        const turns = 1.92;
+        for (let i = 0; i < heartSamples; i++) {
+          const t = i / (heartSamples - 1);
+          // 下端 (phi = PI) から右半分を昇って一周するハート式
+          const phi = Math.PI - t * turns * Math.PI * 2;
+          const sint = Math.sin(phi);
+          const hx = 16 * sint * sint * sint;
+          const hy = -(13 * Math.cos(phi) - 5 * Math.cos(2 * phi) - 2 * Math.cos(3 * phi) - Math.cos(4 * phi));
+          const s = 1.0 - 0.46 * t;
+          raw.push({
+            x: hx * 22.5 * s,
+            y: (hy * 16.2 - 15) * s + 10
+          });
+        }
+        break;
+      }
+
+      case 6: {
+        // 7. おはな畑のぐるぐる（約320個）
+        targetCount = 320;
+        bounds = { cx: 650, cy: 366, w: 930, h: 530 };
+        const turns = 2.28;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const theta = -Math.PI * 0.65 + t * turns * Math.PI * 2;
+          const petal = Math.pow(0.5 + 0.5 * Math.cos(6 * theta), 0.68);
+          const petalFade = Math.max(0.15, 1.0 - t * 0.65);
+          const rBase = 162 + 118 * petal * petalFade;
+          const s = 1.0 - 0.68 * Math.pow(t, 0.94);
+          raw.push({
+            x: Math.cos(theta) * rBase * 1.42 * s,
+            y: Math.sin(theta) * rBase * 0.96 * s
+          });
+        }
+        break;
+      }
+
+      case 7:
+      default: {
+        // 8. グランド・パレード（約350個）
+        targetCount = 350;
+        bounds = { cx: 650, cy: 366, w: 960, h: 535 };
+        const turns = 2.75;
+        for (let i = 0; i < SAMPLES; i++) {
+          const t = i / (SAMPLES - 1);
+          const theta = -Math.PI * 0.85 + t * turns * Math.PI * 2;
+          const wave = Math.sin(8 * theta) * (1.0 - 0.55 * t);
+          const rx = (465 - 365 * Math.pow(t, 0.92)) + 30 * wave;
+          const ry = (258 - 202 * Math.pow(t, 0.92)) + 21 * wave;
+          raw.push({
+            x: Math.cos(theta) * rx,
+            y: Math.sin(theta) * ry
+          });
+        }
+        break;
+      }
+    }
+
+    return resampleUniform(raw, targetCount, bounds);
+  }
+
+  // =========================================================================
+  // 5. ドミノカラー＆ワンポイント模様ヘルパー
+  // =========================================================================
+  function hslToHexColors(h, s, l) {
+    const hue = ((h % 360) + 360) % 360;
+    return {
+      main: `hsl(${hue|0}, ${s}%, ${l}%)`,
+      top: `hsl(${hue|0}, ${Math.min(100, s + 4)}%, ${Math.min(94, l + 13)}%)`,
+      side: `hsl(${hue|0}, ${s}%, ${Math.max(24, l - 12)}%)`,
+      dark: `hsl(${hue|0}, ${s}%, ${Math.max(18, l - 20)}%)`,
+      motif: `hsla(${hue|0}, 30%, 98%, 0.88)`
+    };
+  }
+
+  function makeDominoStyle(index, total, stageIndex, rng) {
+    const themeOffset = (stageIndex * 47) % 360;
+    let hue = 0;
+    const mode = stageIndex % 4;
+    if (mode === 0) {
+      // なめらかパステル虹グラデーション
+      hue = themeOffset + (index / total) * 360 * 1.5;
+    } else if (mode === 1) {
+      // 7色くっきりレインボーバンド
+      const band = Math.floor((index / total) * 14);
+      const rainbow = [355, 26, 48, 135, 196, 232, 285];
+      hue = (rainbow[band % 7] + Math.floor(stageIndex / 8) * 30) % 360;
+    } else if (mode === 2) {
+      // キャンディツインズ（4個ずつの可愛い交互パステル）
+      const grp = Math.floor(index / 5);
+      hue = themeOffset + grp * 28;
+    } else {
+      // 華やかパレードマルチカラー
+      hue = themeOffset + (index / total) * 720;
+    }
+
+    const sat = 78 + Math.floor(rng() * 12);
+    const lig = 63 + Math.floor(rng() * 7);
+    const colors = hslToHexColors(hue, sat, lig);
+    const motifType = (index + stageIndex * 3) % 8; // 0:星, 1:ハート, 2:王冠, 3:花, 4:月, 5:ダイヤ, 6:水玉, 7:しましま
+    return { colors, motifType, hue: ((hue % 360) + 360) % 360 };
+  }
+
+  // 2D投影面上のローカル基底 (cx, cy, rx, ry, ux, uy) に可愛い模様を描画
+  function drawFaceMotif(c, cx, cy, rx, ry, ux, uy, motifType, color) {
+    c.fillStyle = color;
+    const pt = (a, b) => ({ x: cx + rx * a + ux * b, y: cy + ry * a + uy * b });
+
+    switch (motifType) {
+      case 0: { // 星
+        c.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const ang = -Math.PI * 0.5 + (i * Math.PI) / 5;
+          const rad = (i % 2 === 0) ? 0.52 : 0.25;
+          const p = pt(Math.cos(ang) * rad, -Math.sin(ang) * rad * 0.72);
+          if (i === 0) c.moveTo(p.x, p.y);
+          else c.lineTo(p.x, p.y);
+        }
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 1: { // ハート
+        const top = pt(0, 0.14);
+        const bot = pt(0, -0.38);
+        const l1 = pt(-0.52, 0.42);
+        const l2 = pt(-0.58, -0.08);
+        const r1 = pt(0.52, 0.42);
+        const r2 = pt(0.58, -0.08);
+        c.beginPath();
+        c.moveTo(top.x, top.y);
+        c.bezierCurveTo(l1.x, l1.y, l2.x, l2.y, bot.x, bot.y);
+        c.bezierCurveTo(r2.x, r2.y, r1.x, r1.y, top.x, top.y);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 2: { // 王冠
+        const pts = [
+          pt(-0.44, -0.28),
+          pt(-0.50, 0.24),
+          pt(-0.18, 0.02),
+          pt(0, 0.34),
+          pt(0.18, 0.02),
+          pt(0.50, 0.24),
+          pt(0.44, -0.28)
+        ];
+        c.beginPath();
+        c.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) c.lineTo(pts[i].x, pts[i].y);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 3: { // お花（5つの丸い花びら）
+        for (let i = 0; i < 5; i++) {
+          const ang = (i * Math.PI * 2) / 5;
+          const p = pt(Math.cos(ang) * 0.28, Math.sin(ang) * 0.21);
+          c.beginPath();
+          c.arc(p.x, p.y, 2.3, 0, Math.PI * 2);
+          c.fill();
+        }
+        break;
+      }
+      case 4: { // 三日月
+        const p0 = pt(-0.12, 0.34);
+        const p1 = pt(-0.55, 0);
+        const p2 = pt(-0.12, -0.34);
+        const p3 = pt(-0.22, 0);
+        c.beginPath();
+        c.moveTo(p0.x, p0.y);
+        c.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+        c.quadraticCurveTo(p3.x, p3.y, p0.x, p0.y);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 5: { // ダイヤ
+        const d0 = pt(0, 0.42);
+        const d1 = pt(0.42, 0);
+        const d2 = pt(0, -0.42);
+        const d3 = pt(-0.42, 0);
+        c.beginPath();
+        c.moveTo(d0.x, d0.y);
+        c.lineTo(d1.x, d1.y);
+        c.lineTo(d2.x, d2.y);
+        c.lineTo(d3.x, d3.y);
+        c.closePath();
+        c.fill();
+        break;
+      }
+      case 6: { // 水玉（3つのドット）
+        const dots = [pt(-0.24, 0.22), pt(0.24, -0.02), pt(-0.16, -0.26)];
+        for (let i = 0; i < dots.length; i++) {
+          c.beginPath();
+          c.arc(dots[i].x, dots[i].y, 2.3, 0, Math.PI * 2);
+          c.fill();
+        }
+        break;
+      }
+      case 7:
+      default: { // しましま（2本ストライプ）
+        const bands = [0.16, -0.18];
+        for (let i = 0; i < bands.length; i++) {
+          const b = bands[i];
+          const s0 = pt(-0.58, b + 0.08);
+          const s1 = pt(0.58, b + 0.08);
+          const s2 = pt(0.58, b - 0.08);
+          const s3 = pt(-0.58, b - 0.08);
+          c.beginPath();
+          c.moveTo(s0.x, s0.y);
+          c.lineTo(s1.x, s1.y);
+          c.lineTo(s2.x, s2.y);
+          c.lineTo(s3.x, s3.y);
+          c.closePath();
+          c.fill();
+        }
+        break;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 6. ゲーム状態とオブジェクト管理
+  // =========================================================================
+  // 状態定数
+  const STATE_READY = 'READY';           // 開始前・ロボット準備運動中
+  const STATE_PUSHING = 'PUSHING';       // ロボットが先頭を押すモーション
+  const STATE_FALLING = 'FALLING';       // ドミノ連鎖進行中
+  const STATE_SILENCE = 'SILENCE';       // 抜いた隙間で止まった直後の静寂（0.8秒）
+  const STATE_STOPPED = 'STOPPED';       // ズコーッ！＆そよ風の余韻タイム
+  const STATE_ALL_FALLEN = 'ALL_FALLEN'; // 1個も抜かずに全部倒れた大成功演出
+  const STATE_TRANSITION = 'TRANSITION'; // 次の模様へ波打つように整列中
+
+  let stageIndex = 0;
+  let gameState = STATE_READY;
+  let stateTimer = 0;
+  let ambientTime = 0;
+
+  let dominoes = [];
+  let wavePos = 0;
+  let waveSpeed = 0;
+  let removedIndex = -1;
+  let removedGapGhost = null; // 床に残る抜いた跡シルエット
+  let lastFallenFlatDone = false;
+  let currentBonusType = 0; // 0:通常, 1:半分以上残しボーナス, 2:ギリギリ直前抜き特大ボーナス
+
+  // ポインター・ドラッグ操作管理
+  let activePointerId = null;
+  let pointerDownPos = { x: 0, y: 0 };
+  let pointerCurPos = { x: 0, y: 0 };
+  let hoveredIndex = -1;
+  let hoverLift = 0;
+  let pointerInTray = false;
+  let lastTraySoundSlot = -1;
+  let lastAftermathTouchIdx = -1;
+
+  // 飛んでいく抜いたドミノ演出
+  let flyingDomino = null;
+
+  // コレクション飾り棚
+  const TRAY_RECT = { x: 42, y: 724, w: LOGICAL_W - 84, h: 138 };
+  const NEXT_BTN = { x: 1204, y: 70, r: 43, pressAnim: 0 };
+  const collection = [];
+
+  // おもちゃロボット状態
+  const robot = {
+    x: 160,
+    y: 200,
+    startX: 160,
+    startY: 200,
+    targetX: 160,
+    targetY: 200,
+    facingX: 1,
+    facingY: 0,
+    windAngle: 0,
+    pushAnim: 0,
+    zukoTimer: 0,
+    bigZuko: false,
+    celebrateTimer: 0
+  };
+
+  // エフェクト配列
+  const dustMotes = [];
+  const sparkles = [];
+  const confetti = [];
+  const windLines = [];
+  const shockRings = [];
+
+  function initDustMotes() {
+    const rng = mulberry32(777111);
+    for (let i = 0; i < 26; i++) {
+      dustMotes.push({
+        x: rng() * LOGICAL_W,
+        y: rng() * 700,
+        r: 2.0 + rng() * 3.8,
+        vx: 5 + rng() * 9,
+        vy: -3 + rng() * 6,
+        phase: rng() * Math.PI * 2,
+        alpha: 0.18 + rng() * 0.28
+      });
+    }
+  }
+
+  function spawnSparkles(x, y, count, rainbow) {
+    const rng = mulberry32(((x * 31 + y * 17 + ambientTime * 1000) | 0) >>> 0);
+    for (let i = 0; i < count; i++) {
+      const ang = rng() * Math.PI * 2;
+      const spd = 45 + rng() * 140;
+      const hue = rainbow ? (i * 45 + rng() * 30) % 360 : (42 + rng() * 18);
+      sparkles.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        size: 4 + rng() * 5.5,
+        life: 0,
+        maxLife: 0.45 + rng() * 0.38,
+        color: `hsl(${hue|0}, 95%, 68%)`
+      });
+    }
+  }
+
+  function spawnConfetti() {
+    const rng = mulberry32(((stageIndex + 1) * 99991) >>> 0);
+    for (let i = 0; i < 55; i++) {
+      const hue = (i * 37) % 360;
+      confetti.push({
+        x: 180 + rng() * 920,
+        y: -20 - rng() * 140,
+        vx: (rng() - 0.5) * 90,
+        vy: 95 + rng() * 130,
+        rot: rng() * Math.PI * 2,
+        vrot: (rng() - 0.5) * 9,
+        w: 8 + rng() * 6,
+        h: 5 + rng() * 4,
+        life: 0,
+        maxLife: 2.3,
+        color: `hsl(${hue}, 88%, 65%)`
+      });
+    }
+  }
+
+  function spawnBreezeAcrossRemaining() {
+    windLines.length = 0;
+    if (removedIndex < 0 || removedIndex >= dominoes.length - 1) return;
+
+    // 残っているドミノ群の範囲を計算し、そよ風のラインを3本走らせる
+    let sumX = 0, sumY = 0, cnt = 0;
+    for (let i = removedIndex + 1; i < dominoes.length; i++) {
+      if (!dominoes[i].removed && !dominoes[i].fallen) {
+        sumX += dominoes[i].x;
+        sumY += dominoes[i].y;
+        cnt++;
+      }
+    }
+    if (cnt === 0) return;
+    const cy = sumY / cnt;
+
+    for (let k = 0; k < 3; k++) {
+      windLines.push({
+        yBase: Math.max(110, Math.min(620, cy + (k - 1) * 68)),
+        progress: -0.15 - k * 0.14,
+        speed: 0.62 + k * 0.06,
+        amp: 16 + k * 5
+      });
+    }
+  }
+
+  // =========================================================================
+  // 7. ステージ構築とモーフィング整列
+  // =========================================================================
+  function computeRobotPoseForFirstDomino(d0) {
+    const backDist = 42;
+    let rx = d0.x - Math.cos(d0.angle) * backDist;
+    let ry = d0.y - Math.sin(d0.angle) * backDist;
+    rx = Math.max(92, Math.min(LOGICAL_W - 92, rx));
+    ry = Math.max(82, Math.min(655, ry));
+    return {
+      x: rx,
+      y: ry,
+      fx: Math.cos(d0.angle),
+      fy: Math.sin(d0.angle)
+    };
+  }
+
+  function setupStage(idx, animateTransition) {
+    stageIndex = idx;
+    const rng = mulberry32(10007 + idx * 7919);
+    const pts = generateCoursePoints(idx);
+
+    removedIndex = -1;
+    removedGapGhost = null;
+    hoveredIndex = -1;
+    hoverLift = 0;
+    wavePos = 0;
+    waveSpeed = 0;
+    lastFallenFlatDone = false;
+    currentBonusType = 0;
+    windLines.length = 0;
+
+    const oldDominoes = dominoes;
+    const nextDominoes = new Array(pts.length);
+
+    for (let i = 0; i < pts.length; i++) {
+      const style = makeDominoStyle(i, pts.length, idx, rng);
+      const p = pts[i];
+      let fromX = p.x;
+      let fromY = p.y - 30;
+      let fromAngle = p.angle;
+      let fromScale = 1;
+
+      if (animateTransition && oldDominoes.length > 0) {
+        const mapped = Math.min(oldDominoes.length - 1, Math.floor((i / pts.length) * oldDominoes.length));
+        const od = oldDominoes[mapped];
+        fromX = od.removed ? p.x : od.x;
+        fromY = od.removed ? p.y - 40 : od.y;
+        fromAngle = od.angle;
+        fromScale = od.removed ? 0.2 : 1;
+      }
+
+      nextDominoes[i] = {
+        index: i,
+        x: animateTransition ? fromX : p.x,
+        y: animateTransition ? fromY : p.y,
+        angle: animateTransition ? fromAngle : p.angle,
+        fromX,
+        fromY,
+        fromAngle,
+        fromScale,
+        targetX: p.x,
+        targetY: p.y,
+        targetAngle: p.angle,
+        hopZ: 0,
+        scale: animateTransition ? fromScale : 1,
+        colors: style.colors,
+        motifType: style.motifType,
+        hue: style.hue,
+        removed: false,
+        fallen: false,
+        isLastBeforeGap: false,
+        tilt: 0,
+        tiltVel: 0,
+        wobbleTime: 0,
+        wobbleAmp: 0,
+        touchJiggle: 0
+      };
+    }
+
+    dominoes = nextDominoes;
+
+    const pose = computeRobotPoseForFirstDomino({
+      x: pts[0].x,
+      y: pts[0].y,
+      angle: pts[0].angle
+    });
+
+    if (animateTransition) {
+      robot.startX = robot.x;
+      robot.startY = robot.y;
+      robot.targetX = pose.x;
+      robot.targetY = pose.y;
+      robot.facingX = pose.fx;
+      robot.facingY = pose.fy;
+      robot.pushAnim = 0;
+      robot.zukoTimer = 0;
+      robot.celebrateTimer = 0;
+      gameState = STATE_TRANSITION;
+      stateTimer = 0;
+    } else {
+      robot.x = pose.x;
+      robot.y = pose.y;
+      robot.targetX = pose.x;
+      robot.targetY = pose.y;
+      robot.facingX = pose.fx;
+      robot.facingY = pose.fy;
+      robot.pushAnim = 0;
+      robot.zukoTimer = 0;
+      robot.celebrateTimer = 0;
+      gameState = STATE_READY;
+      stateTimer = 0;
+    }
+  }
+
+  // =========================================================================
+  // 8. コレクション飾り棚のレイアウト計算
+  // =========================================================================
+  function getTraySlotTransform(slotIndex, totalCount) {
+    const padX = 36;
+    const innerW = TRAY_RECT.w - padX * 2;
+    const count = Math.max(1, totalCount);
+
+    if (count <= 22) {
+      // 1段ゆったり表示
+      const step = Math.min(50, innerW / Math.max(16, count));
+      const startX = TRAY_RECT.x + padX + 18;
+      return {
+        x: startX + slotIndex * step,
+        y: TRAY_RECT.y + TRAY_RECT.h * 0.54,
+        scale: 1.0
+      };
+    } else {
+      // 2段表示（30個以上・何十個増えても消えずに美しく整列）
+      const perRow = Math.max(22, Math.ceil(count / 2));
+      const row = Math.floor(slotIndex / perRow);
+      const col = slotIndex % perRow;
+      const step = innerW / perRow;
+      const s = Math.max(0.58, Math.min(0.84, step / 46));
+      return {
+        x: TRAY_RECT.x + padX + step * 0.5 + col * step,
+        y: TRAY_RECT.y + (row === 0 ? 44 : 98),
+        scale: s
+      };
+    }
+  }
+
+  // =========================================================================
+  // 9. インタラクション判定（「1個だけぬく」寛容アシスト判定）
+  // =========================================================================
+  function findBestStandingDomino(px, py) {
+    const HIT_RADIUS = 52; // 44px以上のゆとりあるヒット半径
+    let bestIdx = -1;
+    let bestScore = HIT_RADIUS * HIT_RADIUS;
+
+    for (let i = 0; i < dominoes.length; i++) {
+      const d = dominoes[i];
+      if (d.removed || d.fallen) continue;
+      // 波頭直後のすでに倒れ始めた個体は除外
+      if ((gameState === STATE_FALLING || gameState === STATE_SILENCE) && i <= Math.floor(wavePos)) {
+        continue;
+      }
+      // 見た目の中心は少し上にあるため、立っている中心(y - 12)との距離で判定
+      const dx = px - d.x;
+      const dy = py - (d.y - 12);
+      const distSq = dx * dx + dy * dy;
+      if (distSq < bestScore) {
+        bestScore = distSq;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function canPluckNow() {
+    if (removedIndex !== -1) return false;
+    return (
+      gameState === STATE_READY ||
+      gameState === STATE_PUSHING ||
+      gameState === STATE_FALLING
+    );
+  }
+
+  function pluckDomino(idx) {
+    if (idx < 0 || idx >= dominoes.length) return;
+    if (removedIndex !== -1) return;
+    const d = dominoes[idx];
+    if (d.removed || d.fallen) return;
+
+    removedIndex = idx;
+    d.removed = true;
+    hoveredIndex = -1;
+    hoverLift = 0;
+
+    // 抜いた跡のシルエット情報を記録
+    removedGapGhost = {
+      x: d.x,
+      y: d.y,
+      angle: d.angle,
+      appearAnim: 0
+    };
+
+    // ボーナス判定：波の直前6個以内（特大ボーナス=2）または全体の半分以上残し（ボーナス=1）
+    let bonusType = 0;
+    const remainingRatio = (dominoes.length - 1 - idx) / dominoes.length;
+    if (gameState === STATE_FALLING) {
+      const distFromWave = idx - Math.floor(wavePos);
+      if (distFromWave >= 1 && distFromWave <= 6) {
+        bonusType = 2; // ギリギリ直前抜き！
+      } else if (remainingRatio >= 0.5) {
+        bonusType = 1; // 半分以上残し！
+      }
+    } else if (remainingRatio >= 0.5) {
+      bonusType = 1;
+    }
+    currentBonusType = bonusType;
+
+    Sound.playPluck(bonusType > 0);
+    spawnSparkles(d.x, d.y - 18, bonusType === 2 ? 22 : (bonusType === 1 ? 14 : 9), bonusType > 0);
+    shockRings.push({ x: d.x, y: d.y - 6, r: 8, maxR: bonusType === 2 ? 66 : 44, life: 0, maxLife: 0.42 });
+
+    // コレクション棚へのジャンプアニメーション開始
+    const nextSlot = collection.length;
+    const dest = getTraySlotTransform(nextSlot, nextSlot + 1);
+    flyingDomino = {
+      startX: d.x,
+      startY: d.y - 24,
+      destX: dest.x,
+      destY: dest.y,
+      t: 0,
+      duration: 0.48,
+      colors: d.colors,
+      motifType: d.motifType,
+      bonusType,
+      slotIndex: nextSlot
+    };
+
+    // もし準備中に途中のドミノを抜いたら、直後にロボットが元気よく先頭を押し始める
+    if (gameState === STATE_READY) {
+      startRobotPush();
+    }
+  }
+
+  function startRobotPush() {
+    if (gameState !== STATE_READY) return;
+    gameState = STATE_PUSHING;
+    stateTimer = 0;
+    robot.pushAnim = 0;
+    Sound.playRobotPush();
+  }
+
+  function triggerDominoFall(idx, isLastBeforeGap) {
+    if (idx < 0 || idx >= dominoes.length) return;
+    const d = dominoes[idx];
+    if (d.fallen || d.removed) return;
+    d.fallen = true;
+    d.isLastBeforeGap = isLastBeforeGap;
+    d.tilt = 0.04;
+    d.tiltVel = isLastBeforeGap ? 4.2 : 6.4;
+
+    if (!isLastBeforeGap) {
+      Sound.playDominoClack(idx / Math.max(1, dominoes.length - 1));
+    }
+  }
+
+  function handleTrayTouch(px, py, isMove) {
+    if (collection.length === 0) return;
+    let closest = -1;
+    let minDist = 36;
+    for (let i = 0; i < collection.length; i++) {
+      const pos = getTraySlotTransform(i, collection.length);
+      const dist = Math.hypot(px - pos.x, py - pos.y);
+      if (dist < minDist) {
+        minDist = dist;
+        closest = i;
+      }
+    }
+    if (closest !== -1 && (!isMove || closest !== lastTraySoundSlot)) {
+      lastTraySoundSlot = closest;
+      const item = collection[closest];
+      item.jiggle = 1.0;
+      item.sparkle = 1.0;
+      Sound.playTrayChime(closest);
+      spawnSparkles(
+        getTraySlotTransform(closest, collection.length).x,
+        getTraySlotTransform(closest, collection.length).y - 10,
+        5,
+        item.bonusType > 0
+      );
+    }
+  }
+
+  // ポインターイベント登録
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    Sound.init();
+
+    const p = clientToLogical(e.clientX, e.clientY);
+
+    // 1. 右上の「つぎの模様へ」ボタン判定
+    if (Math.hypot(p.x - NEXT_BTN.x, p.y - NEXT_BTN.y) <= NEXT_BTN.r + 10) {
+      NEXT_BTN.pressAnim = 1.0;
+      Sound.playTouchTick(1.25);
+      if (gameState !== STATE_TRANSITION) {
+        setupStage(stageIndex + 1, true);
+      }
+      return;
+    }
+
+    // 2. コレクション飾り棚のタッチ判定
+    if (
+      p.x >= TRAY_RECT.x && p.x <= TRAY_RECT.x + TRAY_RECT.w &&
+      p.y >= TRAY_RECT.y - 8 && p.y <= TRAY_RECT.y + TRAY_RECT.h + 12
+    ) {
+      activePointerId = e.pointerId;
+      pointerInTray = true;
+      lastTraySoundSlot = -1;
+      handleTrayTouch(p.x, p.y, false);
+      return;
+    }
+
+    // マルチタッチ誤爆防止：すでにメイン操作中の指があれば無視
+    if (activePointerId !== null) return;
+
+    activePointerId = e.pointerId;
+    pointerInTray = false;
+    pointerDownPos = { x: p.x, y: p.y };
+    pointerCurPos = { x: p.x, y: p.y };
+    lastAftermathTouchIdx = -1;
+
+    // 3. 準備中にロボットまたは先頭ドミノ付近をタップしたら即スタート（抜かずに開始できる親切設計）
+    if (gameState === STATE_READY && dominoes.length > 0) {
+      const d0 = dominoes[0];
+      const nearRobot = Math.hypot(p.x - robot.x, p.y - (robot.y - 16)) < 54;
+      const nearHead = Math.hypot(p.x - d0.x, p.y - (d0.y - 12)) < 38;
+      if (nearRobot || nearHead) {
+        startRobotPush();
+        activePointerId = null;
+        return;
+      }
+    }
+
+    // 4. まだ1個抜いていないとき：一番近い未転倒ドミノをハイライトキャッチ
+    if (canPluckNow()) {
+      const idx = findBestStandingDomino(p.x, p.y);
+      if (idx !== -1) {
+        hoveredIndex = idx;
+        hoverLift = 1.0;
+        Sound.playTouchTick(1.0);
+      }
+    } else {
+      // すでに抜いた後や余韻中に未転倒ドミノを触ると「カチャ」と控えめに揺れる
+      const idx = findBestStandingDomino(p.x, p.y);
+      if (idx !== -1) {
+        dominoes[idx].touchJiggle = 1.0;
+        lastAftermathTouchIdx = idx;
+        Sound.playTouchTick(1.12);
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    e.preventDefault();
+    if (e.pointerId !== activePointerId) return;
+
+    const p = clientToLogical(e.clientX, e.clientY);
+    pointerCurPos = { x: p.x, y: p.y };
+
+    if (pointerInTray) {
+      handleTrayTouch(p.x, p.y, true);
+      return;
+    }
+
+    if (canPluckNow()) {
+      if (hoveredIndex !== -1) {
+        const hd = dominoes[hoveredIndex];
+        // 掴んでいる間にそのドミノまで波が到達してしまった場合は隣の未転倒へ逃がす
+        if (hd.fallen || hd.removed) {
+          hoveredIndex = findBestStandingDomino(p.x, p.y);
+          return;
+        }
+
+        // 列の進行方向（接線）と外側方向（法線・上下）へのスライド量を計算
+        const tx = Math.cos(hd.angle);
+        const ty = Math.sin(hd.angle);
+        const dx = p.x - hd.x;
+        const dy = p.y - (hd.y - 12);
+        const perpDist = Math.abs(-ty * dx + tx * dy);
+        const dragFromStart = Math.hypot(p.x - pointerDownPos.x, p.y - pointerDownPos.y);
+
+        // 外側・上方向・コレクション棚方向へ28px以上スライドしたら即座に「スポッ！」と抜ける
+        if ((dragFromStart >= 28 && perpDist >= 22) || dragFromStart >= 52 || (p.y - pointerDownPos.y >= 28) || (pointerDownPos.y - p.y >= 28)) {
+          pluckDomino(hoveredIndex);
+          return;
+        }
+
+        // 列に沿って指を少し動かしたときは隣の未転倒ドミノへ狙いを変えられる
+        const nearIdx = findBestStandingDomino(p.x, p.y);
+        if (nearIdx !== -1 && nearIdx !== hoveredIndex) {
+          hoveredIndex = nearIdx;
+          hoverLift = 1.0;
+          pointerDownPos = { x: dominoes[nearIdx].x, y: dominoes[nearIdx].y - 12 };
+          Sound.playTouchTick(1.06);
+        }
+      } else {
+        // 床からドラッグして列に触れた場合もキャッチ
+        const idx = findBestStandingDomino(p.x, p.y);
+        if (idx !== -1) {
+          hoveredIndex = idx;
+          hoverLift = 1.0;
+          pointerDownPos = { x: p.x, y: p.y };
+          Sound.playTouchTick(1.0);
+        }
+      }
+    } else {
+      // 余韻中に残った未転倒ドミノをなぞると「カチャ、カチャ」と揺れる
+      const idx = findBestStandingDomino(p.x, p.y);
+      if (idx !== -1 && idx !== lastAftermathTouchIdx) {
+        lastAftermathTouchIdx = idx;
+        dominoes[idx].touchJiggle = 1.0;
+        Sound.playTouchTick(1.05 + (idx % 5) * 0.05);
+      }
+    }
+  }, { passive: false });
+
+  function onPointerRelease(e) {
+    if (e.pointerId !== activePointerId) return;
+    e.preventDefault();
+
+    // ちょんとタップや短いフリックで指を離しただけでも気持ちよくスポッと抜ける
+    if (!pointerInTray && canPluckNow() && hoveredIndex !== -1) {
+      pluckDomino(hoveredIndex);
+    }
+
+    hoveredIndex = -1;
+    pointerInTray = false;
+    lastTraySoundSlot = -1;
+    activePointerId = null;
+  }
+
+  canvas.addEventListener('pointerup', onPointerRelease, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerRelease, { passive: false });
+
+  // =========================================================================
+  // 10. メイン更新ループ
+  // =========================================================================
+  function update(dt) {
+    ambientTime += dt;
+    stateTimer += dt;
+    robot.windAngle += dt * (gameState === STATE_READY ? 4.2 : 2.0);
+
+    if (NEXT_BTN.pressAnim > 0) {
+      NEXT_BTN.pressAnim = Math.max(0, NEXT_BTN.pressAnim - dt * 4.5);
+    }
+
+    if (removedGapGhost && removedGapGhost.appearAnim < 1) {
+      removedGapGhost.appearAnim = Math.min(1, removedGapGhost.appearAnim + dt * 4.0);
+    }
+
+    // 陽だまりの光の粒更新
+    for (let i = 0; i < dustMotes.length; i++) {
+      const m = dustMotes[i];
+      m.x += m.vx * dt;
+      m.y += (m.vy + Math.sin(ambientTime * 1.1 + m.phase) * 4) * dt;
+      if (m.x > LOGICAL_W + 20) m.x = -20;
+      if (m.y < -20) m.y = 700;
+      if (m.y > 710) m.y = -10;
+    }
+
+    // キラキラパーティクル更新
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const s = sparkles[i];
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        sparkles.splice(i, 1);
+        continue;
+      }
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 180 * dt;
+    }
+
+    // 紙吹雪更新
+    for (let i = confetti.length - 1; i >= 0; i--) {
+      const cf = confetti[i];
+      cf.life += dt;
+      if (cf.life >= cf.maxLife) {
+        confetti.splice(i, 1);
+        continue;
+      }
+      cf.x += (cf.vx + Math.sin(cf.life * 5 + i) * 35) * dt;
+      cf.y += cf.vy * dt;
+      cf.rot += cf.vrot * dt;
+    }
+
+    // 波紋エフェクト更新
+    for (let i = shockRings.length - 1; i >= 0; i--) {
+      const sr = shockRings[i];
+      sr.life += dt;
+      if (sr.life >= sr.maxLife) {
+        shockRings.splice(i, 1);
+      }
+    }
+
+    // そよ風ライン更新
+    for (let i = 0; i < windLines.length; i++) {
+      windLines[i].progress += windLines[i].speed * dt;
+    }
+
+    // 飛んでいくドミノの棚収納アニメーション
+    if (flyingDomino) {
+      flyingDomino.t += dt / flyingDomino.duration;
+      if (flyingDomino.t >= 1) {
+        collection.push({
+          colors: flyingDomino.colors,
+          motifType: flyingDomino.motifType,
+          bonusType: flyingDomino.bonusType,
+          jiggle: 1.0,
+          sparkle: 1.0
+        });
+        const dest = getTraySlotTransform(collection.length - 1, collection.length);
+        Sound.playTrayLand(flyingDomino.slotIndex, flyingDomino.bonusType > 0);
+        spawnSparkles(dest.x, dest.y - 8, flyingDomino.bonusType > 0 ? 12 : 6, flyingDomino.bonusType > 0);
+        flyingDomino = null;
+      }
+    }
+
+    // コレクション棚の揺れ・光り減衰
+    for (let i = 0; i < collection.length; i++) {
+      if (collection[i].jiggle > 0) {
+        collection[i].jiggle = Math.max(0, collection[i].jiggle - dt * 2.8);
+      }
+      if (collection[i].sparkle > 0) {
+        collection[i].sparkle = Math.max(0, collection[i].sparkle - dt * 1.8);
+      }
+    }
+
+    // ステージ状態マシン
+    const totalCount = dominoes.length;
+
+    if (gameState === STATE_TRANSITION) {
+      // 波打つようにサァーッと跳ねて次の模様へ整列するアニメーション
+      const DURATION = 1.05;
+      const overall = Math.min(1, stateTimer / DURATION);
+      Sound.playRearrangeTick(overall);
+
+      // ロボットの移動補間
+      const rt = easeInOutCubic(Math.min(1, stateTimer / 0.85));
+      robot.x = robot.startX + (robot.targetX - robot.startX) * rt;
+      robot.y = robot.startY + (robot.targetY - robot.startY) * rt;
+
+      let allDone = true;
+      for (let i = 0; i < totalCount; i++) {
+        const d = dominoes[i];
+        const delay = (i / totalCount) * 0.48;
+        const localT = Math.max(0, Math.min(1, (stateTimer - delay) / 0.54));
+        if (localT < 1) allDone = false;
+        const e = easeOutBack(localT);
+        d.x = d.fromX + (d.targetX - d.fromX) * e;
+        d.y = d.fromY + (d.targetY - d.fromY) * e;
+
+        // 角度の最短回転補間
+        let da = d.targetAngle - d.fromAngle;
+        while (da > Math.PI) da -= Math.PI * 2;
+        while (da < -Math.PI) da += Math.PI * 2;
+        d.angle = d.fromAngle + da * Math.min(1, localT * 1.15);
+
+        d.hopZ = Math.sin(localT * Math.PI) * 26;
+        d.scale = d.fromScale + (1 - d.fromScale) * Math.min(1, localT * 1.4);
+      }
+
+      if (allDone && stateTimer >= DURATION) {
+        for (let i = 0; i < totalCount; i++) {
+          dominoes[i].x = dominoes[i].targetX;
+          dominoes[i].y = dominoes[i].targetY;
+          dominoes[i].angle = dominoes[i].targetAngle;
+          dominoes[i].hopZ = 0;
+          dominoes[i].scale = 1;
+        }
+        robot.x = robot.targetX;
+        robot.y = robot.targetY;
+        gameState = STATE_READY;
+        stateTimer = 0;
+      }
+      return;
+    }
+
+    if (gameState === STATE_READY) {
+      // 約2.5秒経過でロボットが自動的に「えいっ！」と先頭を押す
+      if (stateTimer >= 2.5) {
+        startRobotPush();
+      }
+    } else if (gameState === STATE_PUSHING) {
+      robot.pushAnim = Math.min(1, stateTimer / 0.34);
+      if (stateTimer >= 0.28) {
+        // もし先頭0番がすでに抜かれていたら、ロボットがその場で空振りして急停止へ！
+        if (removedIndex === 0) {
+          Sound.playFlatFall();
+          if (dominoes.length > 1) {
+            dominoes[1].wobbleAmp = 0.24;
+            dominoes[1].wobbleTime = 0;
+          }
+          gameState = STATE_SILENCE;
+          stateTimer = 0;
+          lastFallenFlatDone = true;
+        } else {
+          gameState = STATE_FALLING;
+          stateTimer = 0;
+          wavePos = 0;
+          triggerDominoFall(0, removedIndex === 1);
+        }
+      }
+    } else if (gameState === STATE_FALLING) {
+      // 倒れ始めはゆっくり始まり、徐々に加速して全体が約8.5〜10.5秒で倒れる速度カーブ
+      const prog = Math.min(1, wavePos / Math.max(1, totalCount - 1));
+      const baseRate = (totalCount / 9.2) * (0.46 + 0.92 * Math.pow(prog, 0.72));
+
+      // 波頭のすぐ目の前（2〜8個先）を狙っているときは約0.65倍にスローモーション補正！
+      let slowFactor = 1.0;
+      if (canPluckNow() && activePointerId !== null) {
+        if (hoveredIndex !== -1) {
+          const distIdx = hoveredIndex - Math.floor(wavePos);
+          if (distIdx >= 1 && distIdx <= 9) {
+            slowFactor = 0.64;
+          }
+        } else {
+          const headIdx = Math.min(totalCount - 1, Math.max(0, Math.floor(wavePos)));
+          const hd = dominoes[headIdx];
+          if (Math.hypot(pointerCurPos.x - hd.x, pointerCurPos.y - hd.y) < 165) {
+            slowFactor = 0.65;
+          }
+        }
+      }
+
+      waveSpeed = baseRate * slowFactor;
+      const prevIdx = Math.floor(wavePos);
+      const stopLimit = (removedIndex !== -1 && removedIndex > prevIdx)
+        ? (removedIndex - 1)
+        : (totalCount - 1);
+
+      wavePos = Math.min(stopLimit, wavePos + waveSpeed * dt);
+      const curIdx = Math.floor(wavePos);
+
+      for (let i = prevIdx + 1; i <= curIdx; i++) {
+        if (i === removedIndex) break;
+        const isBeforeGap = (removedIndex !== -1 && i === removedIndex - 1);
+        triggerDominoFall(i, isBeforeGap);
+      }
+
+      // もし抜いたのが現在の波頭直後（すでにprevIdx === removedIndex - 1だった場合）にも対応
+      if (removedIndex !== -1 && prevIdx === removedIndex - 1 && dominoes[prevIdx]) {
+        dominoes[prevIdx].isLastBeforeGap = true;
+      }
+
+      // 抜いた隙間の手前まで到達したかチェック
+      if (removedIndex !== -1 && curIdx >= removedIndex - 1) {
+        const lastIdx = removedIndex - 1;
+        if (lastIdx >= 0 && dominoes[lastIdx].tilt >= Math.PI * 0.49) {
+          // 最後の1個が床にペタンと平たく倒れ切った瞬間！
+          dominoes[lastIdx].tilt = Math.PI * 0.5;
+          Sound.playFlatFall();
+          shockRings.push({
+            x: dominoes[lastIdx].x + Math.cos(dominoes[lastIdx].angle) * 26,
+            y: dominoes[lastIdx].y + Math.sin(dominoes[lastIdx].angle) * 26,
+            r: 4,
+            maxR: 28,
+            life: 0,
+            maxLife: 0.35
+          });
+
+          // 隙間の向こう側の未転倒先頭ドミノが風圧で「おっとっと…」と揺れる
+          if (removedIndex + 1 < totalCount) {
+            const nextStand = dominoes[removedIndex + 1];
+            nextStand.wobbleAmp = 0.25;
+            nextStand.wobbleTime = 0;
+          }
+
+          gameState = STATE_SILENCE;
+          stateTimer = 0;
+          lastFallenFlatDone = true;
+        }
+      } else if (removedIndex === -1 && curIdx >= totalCount - 1) {
+        // 1個も抜かずに最後まで到達！
+        const finalDom = dominoes[totalCount - 1];
+        if (finalDom.tilt >= Math.PI * 0.48) {
+          gameState = STATE_ALL_FALLEN;
+          stateTimer = 0;
+          robot.celebrateTimer = 0.01;
+          Sound.playAllClearFanfare();
+          spawnConfetti();
+        }
+      }
+    } else if (gameState === STATE_SILENCE) {
+      // 約0.8秒の「シーン……」という完全な静寂の間！
+      if (stateTimer >= 0.8) {
+        gameState = STATE_STOPPED;
+        stateTimer = 0;
+        robot.zukoTimer = 0.01;
+        robot.bigZuko = (currentBonusType === 2);
+        Sound.playRobotZuko(currentBonusType > 0);
+        spawnBreezeAcrossRemaining();
+      }
+    } else if (gameState === STATE_STOPPED) {
+      robot.zukoTimer += dt;
+      // 残ったドミノの上を控えめなキラキラが時々きらめく
+      if (Math.floor((stateTimer - dt) * 4) !== Math.floor(stateTimer * 4) && stateTimer < 3.2) {
+        const remCount = totalCount - (removedIndex + 1);
+        if (remCount > 0) {
+          const pick = removedIndex + 1 + ((Math.floor(stateTimer * 37)) % remCount);
+          if (dominoes[pick] && !dominoes[pick].removed) {
+            spawnSparkles(dominoes[pick].x, dominoes[pick].y - 24, 2, false);
+          }
+        }
+      }
+      // 止まってから約4.5秒経過で自動的に次の模様へ組み替わる
+      if (stateTimer >= 4.5) {
+        setupStage(stageIndex + 1, true);
+      }
+    } else if (gameState === STATE_ALL_FALLEN) {
+      robot.celebrateTimer += dt;
+      // 全部倒れきった大成功の約2.3秒後に自動で次の模様へ
+      if (stateTimer >= 2.35) {
+        setupStage(stageIndex + 1, true);
+      }
+    }
+
+    // 各ドミノの物理角度・揺れアニメーション更新
+    for (let i = 0; i < totalCount; i++) {
+      const d = dominoes[i];
+      if (d.removed) continue;
+
+      if (d.fallen) {
+        const isFinalSingle = (i === totalCount - 1) || d.isLastBeforeGap;
+        const maxTilt = isFinalSingle ? (Math.PI * 0.5) : 1.09; // 通常は約62.5度でもたれかかり、隙間直前のみ90度平倒れ
+        if (d.tilt < maxTilt) {
+          const accel = isFinalSingle ? 22.0 : 32.0;
+          d.tiltVel += accel * dt;
+          d.tilt = Math.min(maxTilt, d.tilt + d.tiltVel * dt);
+        }
+      } else {
+        // 風圧の「おっとっと…」揺れ
+        if (d.wobbleAmp > 0.002) {
+          d.wobbleTime += dt;
+          d.wobbleAmp *= Math.pow(0.14, dt);
+          d.tilt = Math.sin(d.wobbleTime * 15.5) * d.wobbleAmp;
+          if (d.wobbleAmp <= 0.003) {
+            d.wobbleAmp = 0;
+            d.tilt = 0;
+          }
+        } else if (d.touchJiggle > 0) {
+          // 余韻中に指でなぞったときの「カチャ」揺れ
+          d.touchJiggle = Math.max(0, d.touchJiggle - dt * 3.2);
+          d.tilt = Math.sin((1 - d.touchJiggle) * Math.PI * 4) * 0.14 * d.touchJiggle;
+        } else {
+          d.tilt = 0;
+        }
+      }
+    }
+  }
+
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function easeOutBack(t) {
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  // =========================================================================
+  // 11. 2.5Dドミノ・おもちゃロボット・飾り棚・UIの描画
+  // =========================================================================
+  const DOM_W = 21.5; // 横幅
+  const DOM_T = 6.8;  // 厚み
+  const DOM_H = 31.0; // 高さ
+  const PROJ_Z = 0.78;
+
+  // 3D直方体投影による立体ドミノ描画（高速ポリゴン描画）
+  function drawDomino3D(d, isHovered) {
+    const s = d.scale;
+    if (s <= 0.05) return;
+
+    const w2 = (DOM_W * 0.5) * s;
+    const tFull = DOM_T * s;
+    const hFull = DOM_H * s;
+
+    const liftZ = d.hopZ + (isHovered ? (10 + Math.sin(ambientTime * 14) * 2.5) : 0);
+    const tilt = d.tilt;
+
+    const ca = Math.cos(d.angle);
+    const sa = Math.sin(d.angle);
+    const ct = Math.cos(tilt);
+    const st = Math.sin(tilt);
+
+    // 基底ベクトル (3D -> 2D斜め見下ろし投影: screenX = X, screenY = Y - Z * PROJ_Z)
+    // R: 横幅ベクトル (-sa, ca, 0)
+    const rx = -sa * w2;
+    const ry = ca * w2;
+
+    // F': 前面厚み方向 (-tFull .. 0 をヒンジ前端基準で配置)
+    // 前面下端をヒンジ pivot = (d.x + ca * tFull*0.5, d.y + sa * tFull*0.5, liftZ) とする
+    const pivX = d.x + ca * (tFull * 0.5);
+    const pivY = d.y + sa * (tFull * 0.5) - liftZ * PROJ_Z;
+
+    // 背面方向ベクトル B = -F' * tFull = (-ct*ca, -ct*sa, st) * tFull
+    const bx = -ct * ca * tFull;
+    const by = (-ct * sa - st * PROJ_Z) * tFull;
+
+    // 高さ方向ベクトル U' * hFull = (st*ca, st*sa, ct) * hFull
+    const ux = st * ca * hFull;
+    const uy = (st * sa - ct * PROJ_Z) * hFull;
+
+    // 床の落ち影
+    const shadowX = d.x + st * ca * (hFull * 0.52) + 3;
+    const shadowY = d.y + st * sa * (hFull * 0.52) + 4;
+    ctx.save();
+    ctx.translate(shadowX, shadowY);
+    ctx.rotate(d.angle);
+    ctx.fillStyle = isHovered ? 'rgba(90, 58, 25, 0.28)' : 'rgba(110, 72, 35, 0.19)';
+    const shLen = (tFull + Math.abs(st) * hFull * 0.92) * 0.62;
+    const shWid = w2 * (isHovered ? 1.18 : 1.04);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, shLen + 2, shWid, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // ホバー中のぷるん発光リング
+    if (isHovered) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 215, 70, 0.92)';
+      ctx.lineWidth = 3.5;
+      ctx.fillStyle = 'rgba(255, 245, 175, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 2, 23, 15, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 8頂点の2D座標を計算
+    // Front bottom: L=(piv - R), R=(piv + R)
+    const fblX = pivX - rx, fblY = pivY - ry;
+    const fbrX = pivX + rx, fbrY = pivY + ry;
+    // Back bottom: fbl + B, fbr + B
+    const bblX = fblX + bx, bblY = fblY + by;
+    const bbrX = fbrX + bx, bbrY = fbrY + by;
+    // Front top: fbl + U, fbr + U
+    const ftlX = fblX + ux, ftlY = fblY + uy;
+    const ftrX = fbrX + ux, ftrY = fbrY + uy;
+    // Back top: bbl + U, bbr + U
+    const btlX = bblX + ux, btlY = bblY + uy;
+    const btrX = bbrX + ux, btrY = bbrY + uy;
+
+    // カメラ視線ベクトル C = (0, 0.62, PROJ_Z) との内積で可視面を判定
+    const camY = 0.62;
+    const camZ = PROJ_Z;
+
+    // 前面法線 F' = (ct*ca, ct*sa, -st)
+    const dotFront = (ct * sa) * camY + (-st) * camZ;
+    // 右側面法線 R = (-sa, ca, 0)
+    const dotRight = ca * camY;
+    // 上面法線 U' = (st*ca, st*sa, ct)
+    const dotTop = (st * sa) * camY + ct * camZ;
+
+    // 1. 側面（細い厚み面）
+    ctx.fillStyle = d.colors.dark;
+    ctx.beginPath();
+    if (dotRight >= 0) {
+      ctx.moveTo(fbrX, fbrY);
+      ctx.lineTo(bbrX, bbrY);
+      ctx.lineTo(btrX, btrY);
+      ctx.lineTo(ftrX, ftrY);
+    } else {
+      ctx.moveTo(fblX, fblY);
+      ctx.lineTo(bblX, bblY);
+      ctx.lineTo(btlX, btlY);
+      ctx.lineTo(ftlX, ftlY);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 2. 広い顔面（前面または背面）＋可愛いワンポイント模様
+    let faceCx, faceCy;
+    if (dotFront >= 0) {
+      ctx.fillStyle = d.colors.main;
+      ctx.beginPath();
+      ctx.moveTo(fblX, fblY);
+      ctx.lineTo(fbrX, fbrY);
+      ctx.lineTo(ftrX, ftrY);
+      ctx.lineTo(ftlX, ftlY);
+      ctx.closePath();
+      ctx.fill();
+      faceCx = (fblX + ftrX) * 0.5;
+      faceCy = (fblY + ftrY) * 0.5;
+    } else {
+      ctx.fillStyle = d.colors.side;
+      ctx.beginPath();
+      ctx.moveTo(bblX, bblY);
+      ctx.lineTo(bbrX, bbrY);
+      ctx.lineTo(btrX, btrY);
+      ctx.lineTo(btlX, btlY);
+      ctx.closePath();
+      ctx.fill();
+      faceCx = (bblX + btrX) * 0.5;
+      faceCy = (bblY + btrY) * 0.5;
+    }
+
+    // 広い面が十分見えている角度のときにワンポイント模様を描画
+    if (Math.abs(dotFront) > 0.22 && s > 0.65) {
+      drawFaceMotif(
+        ctx,
+        faceCx,
+        faceCy,
+        rx * 0.92,
+        ry * 0.92,
+        ux * 0.44,
+        uy * 0.44,
+        d.motifType,
+        d.colors.motif
+      );
+    }
+
+    // 3. 上面ハイライト（または大きく倒れたときの底面）
+    if (dotTop >= 0) {
+      ctx.fillStyle = d.colors.top;
+      ctx.beginPath();
+      ctx.moveTo(ftlX, ftlY);
+      ctx.lineTo(ftrX, ftrY);
+      ctx.lineTo(btrX, btrY);
+      ctx.lineTo(btlX, btlY);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 輪郭エッジをほんのり締める軽量ハイライト線
+    ctx.strokeStyle = isHovered ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = isHovered ? 2.0 : 1.0;
+    ctx.beginPath();
+    ctx.moveTo(ftlX, ftlY);
+    ctx.lineTo(ftrX, ftrY);
+    ctx.lineTo(btrX, btrY);
+    ctx.stroke();
+  }
+
+  // 波頭から数個先までの進行方向視覚誘導グロー
+  function drawWaveGuidance() {
+    if (gameState !== STATE_FALLING) return;
+    const head = Math.floor(wavePos);
+    const maxLook = 10;
+
+    for (let k = 1; k <= maxLook; k++) {
+      const idx = head + k;
+      if (idx >= dominoes.length) break;
+      if (removedIndex !== -1 && idx >= removedIndex) break;
+      const d = dominoes[idx];
+      if (d.removed || d.fallen) continue;
+
+      const ratio = 1 - k / (maxLook + 1);
+      const pulse = 0.75 + 0.25 * Math.sin(ambientTime * 12 - k * 0.6);
+      ctx.fillStyle = `rgba(255, 222, 95, ${(0.34 * ratio * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(d.x, d.y + 1, 16 * ratio + 6, 10 * ratio + 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 床に残る「ぽっかり空いた1個ぶんの隙間シルエット」
+  function drawRemovedGapSilhouette() {
+    if (!removedGapGhost) return;
+    const g = removedGapGhost;
+    const a = g.appearAnim;
+    ctx.save();
+    ctx.translate(g.x, g.y + 1);
+    ctx.rotate(g.angle);
+
+    ctx.fillStyle = `rgba(175, 138, 96, ${(0.18 * a).toFixed(3)})`;
+    ctx.strokeStyle = `rgba(160, 120, 78, ${(0.45 * a).toFixed(3)})`;
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([4, 3]);
+    roundRectPath(ctx, -5.5, -12.5, 11, 25, 3.5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ゼンマイ仕掛けのおもちゃロボット描画（文字一切なし・表情と動きのみで表現）
+  function drawToyRobot() {
+    ctx.save();
+    let rx = robot.x;
+    let ry = robot.y;
+    let bodyRot = 0;
+    let bounceY = 0;
+    let armRaise = 0;
+    let pushReach = 0;
+
+    const faceDir = robot.facingX >= 0 ? 1 : -1;
+
+    if (gameState === STATE_READY) {
+      // ワクワク足踏み準備運動
+      bounceY = -Math.abs(Math.sin(ambientTime * 7.5)) * 6;
+      bodyRot = Math.sin(ambientTime * 7.5) * 0.08;
+      // 先頭付近にやさしいタッチ誘導リング
+      const ringPulse = (ambientTime * 1.1) % 1;
+      ctx.strokeStyle = `rgba(255, 195, 75, ${(0.55 * (1 - ringPulse)).toFixed(3)})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry + 6, 22 + ringPulse * 24, 13 + ringPulse * 14, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (gameState === STATE_PUSHING) {
+      // 「えいっ！」と前に押し出す動き
+      const p = Math.sin(robot.pushAnim * Math.PI);
+      pushReach = p * 16;
+      rx += robot.facingX * pushReach;
+      ry += robot.facingY * pushReach;
+      bodyRot = faceDir * p * 0.22;
+    } else if (gameState === STATE_FALLING || gameState === STATE_SILENCE) {
+      // 万歳して応援（静寂の0.8秒間はピタッと固まって「あれ…？」の間を作る）
+      if (gameState === STATE_FALLING) {
+        bounceY = -Math.abs(Math.sin(ambientTime * 10)) * 5;
+        armRaise = 1;
+      } else {
+        bounceY = 0;
+        armRaise = 0.85;
+      }
+    } else if (gameState === STATE_STOPPED) {
+      // ズコーッ！と可愛くひっくり返って足をバタバタ
+      const zt = Math.min(1, robot.zukoTimer / 0.32);
+      const jumpArc = robot.bigZuko ? Math.sin(zt * Math.PI) * -28 : Math.sin(zt * Math.PI) * -12;
+      bounceY = jumpArc + zt * 8;
+      bodyRot = -faceDir * easeOutBack(zt) * 1.48; // ゴロンと横にひっくり返る
+    } else if (gameState === STATE_ALL_FALLEN) {
+      // 大喜びでぴょんぴょんジャンプ！
+      bounceY = -Math.abs(Math.sin(robot.celebrateTimer * 11)) * 20;
+      bodyRot = Math.sin(robot.celebrateTimer * 11) * 0.12;
+      armRaise = 1.2;
+    } else if (gameState === STATE_TRANSITION) {
+      // 起き上がって元気よく手を振る
+      bounceY = -Math.abs(Math.sin(ambientTime * 12)) * 7;
+      armRaise = 0.7 + Math.sin(ambientTime * 18) * 0.4;
+    }
+
+    // 足元の影
+    ctx.fillStyle = 'rgba(110, 74, 36, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(rx, ry + 10, 24, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(rx, ry + bounceY);
+    ctx.rotate(bodyRot);
+
+    // 背中の金色のゼンマイネジ
+    ctx.save();
+    ctx.translate(-faceDir * 22, -16);
+    const windScale = Math.cos(robot.windAngle * 2);
+    ctx.strokeStyle = '#d89628';
+    ctx.fillStyle = '#ffd25a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-faceDir * 9, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(-faceDir * 13, -5, 5, Math.max(1.8, Math.abs(windScale) * 5.5), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(-faceDir * 13, 5, 5, Math.max(1.8, Math.abs(windScale) * 5.5), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // 木製・丸っこい足（ずっこけ中はバタバタ動く）
+    const legKick = (gameState === STATE_STOPPED)
+      ? Math.sin(ambientTime * 22) * 5
+      : (gameState === STATE_READY ? Math.sin(ambientTime * 7.5) * 3 : 0);
+    ctx.fillStyle = '#d67c42';
+    ctx.strokeStyle = '#9c4e20';
+    ctx.lineWidth = 2;
+    roundRectPath(ctx, -14, 0 + legKick, 11, 10, 5);
+    ctx.fill();
+    ctx.stroke();
+    roundRectPath(ctx, 3, 0 - legKick, 11, 10, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    // パステルブリキ＆木の丸っこい胴体
+    const bodyGrad = ctx.createLinearGradient(-18, -32, 18, 4);
+    bodyGrad.addColorStop(0, '#78c8e6');
+    bodyGrad.addColorStop(1, '#4ca3c7');
+    ctx.fillStyle = bodyGrad;
+    ctx.strokeStyle = '#337491';
+    ctx.lineWidth = 2.2;
+    roundRectPath(ctx, -19, -30, 38, 33, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // お腹の可愛いハート型または丸い木製プレート
+    ctx.fillStyle = '#ffe9b8';
+    ctx.beginPath();
+    ctx.arc(0, -13, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff8a75';
+    ctx.beginPath();
+    ctx.arc(0, -13, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 両手（押す・万歳する）
+    ctx.fillStyle = '#f4b256';
+    ctx.strokeStyle = '#a8691e';
+    ctx.lineWidth = 2;
+    const armY = -20 - armRaise * 12;
+    const armOut = pushReach > 2 ? faceDir * 12 : 0;
+    ctx.beginPath();
+    ctx.arc(-21 + armOut * 0.5, armY, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(21 + armOut, armY - (armRaise > 0 ? 2 : 0), 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // まんまるな頭
+    const headGrad = ctx.createLinearGradient(-16, -56, 16, -26);
+    headGrad.addColorStop(0, '#ffe8c2');
+    headGrad.addColorStop(1, '#f0c98d');
+    ctx.fillStyle = headGrad;
+    ctx.strokeStyle = '#a67638';
+    ctx.lineWidth = 2.2;
+    roundRectPath(ctx, -17, -54, 34, 27, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    // 頭のアンテナ（赤い玉がピカッと光る）
+    ctx.strokeStyle = '#8f622a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -54);
+    ctx.lineTo(0, -64);
+    ctx.stroke();
+    ctx.fillStyle = (Math.sin(ambientTime * 6) > 0) ? '#ff5959' : '#ff8877';
+    ctx.beginPath();
+    ctx.arc(0, -66, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ほっぺ
+    ctx.fillStyle = 'rgba(255, 130, 130, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(-10 + faceDir * 2, -37, 4, 2.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(10 + faceDir * 2, -37, 4, 2.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 目の表情
+    const eyeOffX = faceDir * 2.5;
+    ctx.strokeStyle = '#422c18';
+    ctx.fillStyle = '#422c18';
+    ctx.lineWidth = 2.3;
+    ctx.lineCap = 'round';
+
+    if (gameState === STATE_STOPPED) {
+      // ズコーッ！の「＞ ＜」目
+      // 左目 ＞
+      ctx.beginPath();
+      ctx.moveTo(-9 + eyeOffX, -45);
+      ctx.lineTo(-4 + eyeOffX, -42);
+      ctx.lineTo(-9 + eyeOffX, -39);
+      ctx.stroke();
+      // 右目 ＜
+      ctx.beginPath();
+      ctx.moveTo(9 + eyeOffX, -45);
+      ctx.lineTo(4 + eyeOffX, -42);
+      ctx.lineTo(9 + eyeOffX, -39);
+      ctx.stroke();
+      // ぽかんと開いた丸い口
+      ctx.beginPath();
+      ctx.arc(eyeOffX, -34, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (gameState === STATE_ALL_FALLEN) {
+      // 大喜びのニッコリ目 ＾ ＾
+      ctx.beginPath();
+      ctx.arc(-6 + eyeOffX, -41, 4, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(6 + eyeOffX, -41, 4, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      // にっこり口
+      ctx.beginPath();
+      ctx.arc(eyeOffX, -36, 4.5, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+    } else {
+      // キラキラ丸目
+      ctx.beginPath();
+      ctx.arc(-6 + eyeOffX, -42, 3.3, 0, Math.PI * 2);
+      ctx.arc(6 + eyeOffX, -42, 3.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-5 + eyeOffX, -43.2, 1.2, 0, Math.PI * 2);
+      ctx.arc(7 + eyeOffX, -43.2, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+      // 可愛い微笑み
+      ctx.beginPath();
+      ctx.arc(eyeOffX, -36.5, 3.4, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+
+    // ズコーッ！のときに頭上に出る文字なし吹き出し（くるくる渦巻き＆汗しずくアイコン）
+    if (gameState === STATE_STOPPED && robot.zukoTimer > 0.08) {
+      const pop = Math.min(1, (robot.zukoTimer - 0.08) * 5);
+      const bx = robot.x + (robot.facingX >= 0 ? 28 : -28);
+      const by = robot.y - 66 - Math.sin(ambientTime * 6) * 3;
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.scale(pop, pop);
+
+      // 吹き出し丸枠
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.strokeStyle = '#d9b589';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 19, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // くるくる渦巻き図形（文字ではない純粋なスパイラルイラスト）
+      ctx.strokeStyle = '#6b94c9';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let a = 0; a < Math.PI * 3.6; a += 0.25) {
+        const rr = 1.2 + a * 0.95;
+        const px = -2 + Math.cos(a + ambientTime * 5) * rr;
+        const py = Math.sin(a + ambientTime * 5) * rr;
+        if (a === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+
+      // 水色の汗しずくアイコン
+      ctx.fillStyle = '#5ec2f7';
+      ctx.beginPath();
+      ctx.moveTo(11, -9);
+      ctx.quadraticCurveTo(16, -1, 13, 3);
+      ctx.quadraticCurveTo(11, 6, 8.5, 3);
+      ctx.quadraticCurveTo(6, -1, 11, -9);
+      ctx.fill();
+
+      ctx.restore();
+    }
+  }
+
+  // 抜いた後に飛んでいくドミノの描画
+  function drawFlyingDomino() {
+    if (!flyingDomino) return;
+    const f = flyingDomino;
+    const t = Math.min(1, f.t);
+    const x = f.startX + (f.destX - f.startX) * easeInOutCubic(t);
+    const linY = f.startY + (f.destY - f.startY) * t;
+    const arcY = -Math.sin(t * Math.PI) * 145;
+    const y = linY + arcY;
+    const rot = Math.sin(t * Math.PI * 2) * 0.22;
+    const sc = 1.25 - 0.22 * t;
+
+    // ボーナス時の虹色トレイルオーラ
+    if (f.bonusType > 0) {
+      ctx.save();
+      ctx.fillStyle = f.bonusType === 2 ? 'rgba(255, 215, 65, 0.42)' : 'rgba(255, 180, 235, 0.38)';
+      ctx.beginPath();
+      ctx.arc(x, y, 28 * sc, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    drawMiniCardDomino(x, y, sc, rot, f.colors, f.motifType, f.bonusType, 1.0);
+  }
+
+  // コレクション棚および飛行中用の正面立体ミニドミノ描画
+  function drawMiniCardDomino(x, y, scale, rot, colors, motifType, bonusType, sparkle) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+
+    const w = 26;
+    const h = 38;
+
+    // 落ち影
+    ctx.fillStyle = 'rgba(85, 50, 20, 0.24)';
+    roundRectPath(ctx, -w * 0.5 + 2, -h * 0.5 + 4, w, h, 5.5);
+    ctx.fill();
+
+    // 下側・右側の立体厚み
+    ctx.fillStyle = colors.dark;
+    roundRectPath(ctx, -w * 0.5 + 1.5, -h * 0.5 + 3, w, h, 5.5);
+    ctx.fill();
+
+    // メイン表面
+    ctx.fillStyle = colors.main;
+    roundRectPath(ctx, -w * 0.5, -h * 0.5, w, h, 5.5);
+    ctx.fill();
+
+    // 上部ハイライト縁取り
+    ctx.strokeStyle = colors.top;
+    ctx.lineWidth = 2;
+    roundRectPath(ctx, -w * 0.5 + 1, -h * 0.5 + 1, w - 2, h - 2, 4.5);
+    ctx.stroke();
+
+    // ワンポイント模様
+    drawFaceMotif(ctx, 0, 1, 10.5, 0, 0, -13.5, motifType, colors.motif);
+
+    // ギリギリ抜き特大ボーナスの金色ミニ王冠飾り
+    if (bonusType === 2) {
+      ctx.fillStyle = '#ffd53d';
+      ctx.strokeStyle = '#c98812';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(-8, -h * 0.5 - 1);
+      ctx.lineTo(-10, -h * 0.5 - 10);
+      ctx.lineTo(-4, -h * 0.5 - 5);
+      ctx.lineTo(0, -h * 0.5 - 12);
+      ctx.lineTo(4, -h * 0.5 - 5);
+      ctx.lineTo(10, -h * 0.5 - 10);
+      ctx.lineTo(8, -h * 0.5 - 1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (bonusType === 1) {
+      // 半分以上残しボーナスのキラキラ星バッジ
+      ctx.fillStyle = '#ffe46b';
+      ctx.strokeStyle = '#d4941c';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      for (let k = 0; k < 10; k++) {
+        const ang = -Math.PI * 0.5 + (k * Math.PI) / 5;
+        const r = k % 2 === 0 ? 6.5 : 3.0;
+        const sx = Math.cos(ang) * r;
+        const sy = -h * 0.5 - 4 + Math.sin(ang) * r;
+        if (k === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // タッチ時のキラキラ反射
+    if (sparkle > 0.05) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${(0.55 * sparkle).toFixed(3)})`;
+      roundRectPath(ctx, -w * 0.5 + 2, -h * 0.5 + 2, w - 4, h * 0.42, 4);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // 画面下部のコレクション飾り棚描画
+  function drawCollectionTray() {
+    const { x, y, w, h } = TRAY_RECT;
+
+    // 棚の外影
+    ctx.fillStyle = 'rgba(110, 72, 32, 0.22)';
+    roundRectPath(ctx, x + 3, y + 6, w, h, 24);
+    ctx.fill();
+
+    // 木製外枠
+    const frameGrad = ctx.createLinearGradient(0, y, 0, y + h);
+    frameGrad.addColorStop(0, '#d9a468');
+    frameGrad.addColorStop(0.5, '#c48c4e');
+    frameGrad.addColorStop(1, '#a97238');
+    ctx.fillStyle = frameGrad;
+    roundRectPath(ctx, x, y, w, h, 24);
+    ctx.fill();
+
+    // 内側のあたたかいフェルト風トレイ凹み
+    const innerGrad = ctx.createLinearGradient(0, y + 10, 0, y + h - 10);
+    innerGrad.addColorStop(0, '#966332');
+    innerGrad.addColorStop(0.14, '#ae7944');
+    innerGrad.addColorStop(1, '#be8850');
+    ctx.fillStyle = innerGrad;
+    roundRectPath(ctx, x + 10, y + 10, w - 20, h - 20, 17);
+    ctx.fill();
+
+    // 棚の木製仕切りレール線
+    ctx.strokeStyle = 'rgba(255, 232, 195, 0.28)';
+    ctx.lineWidth = 2;
+    if (collection.length > 22) {
+      ctx.beginPath();
+      ctx.moveTo(x + 22, y + h * 0.51);
+      ctx.lineTo(x + w - 22, y + h * 0.51);
+      ctx.stroke();
+    } else {
+      // 空きスロットのうっすらガイド窪み（まだ少ないときに「ここに並ぶよ」と伝える）
+      const guideSlots = 18;
+      for (let i = 0; i < guideSlots; i++) {
+        const pos = getTraySlotTransform(i, 18);
+        ctx.fillStyle = 'rgba(75, 44, 16, 0.14)';
+        roundRectPath(ctx, pos.x - 12, pos.y - 18, 24, 36, 5);
+        ctx.fill();
+      }
+    }
+
+    // 集めた戦利品ドミノを描画
+    for (let i = 0; i < collection.length; i++) {
+      const item = collection[i];
+      const pos = getTraySlotTransform(i, collection.length);
+      const jigRot = item.jiggle > 0 ? Math.sin(item.jiggle * Math.PI * 5) * 0.18 * item.jiggle : 0;
+      const jigY = item.jiggle > 0 ? -Math.sin(item.jiggle * Math.PI) * 7 : 0;
+      drawMiniCardDomino(
+        pos.x,
+        pos.y + jigY,
+        pos.scale * (1 + item.jiggle * 0.12),
+        jigRot,
+        item.colors,
+        item.motifType,
+        item.bonusType,
+        item.sparkle
+      );
+    }
+  }
+
+  // 右上の文字なし「つぎの模様へ」アイコンボタン描画
+  function drawNextStageButton() {
+    const { x, y, r, pressAnim } = NEXT_BTN;
+    const isPulsing = (gameState === STATE_STOPPED && stateTimer >= 0.8);
+    const pulseScale = isPulsing ? (1 + 0.08 * Math.sin(ambientTime * 6.5)) : 1.0;
+    const sc = pulseScale * (1 - pressAnim * 0.12);
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // 余韻タイムのやさしい光るリング
+    if (isPulsing) {
+      const glowA = 0.35 + 0.25 * Math.sin(ambientTime * 6.5);
+      ctx.strokeStyle = `rgba(255, 215, 75, ${glowA.toFixed(3)})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 8 + Math.sin(ambientTime * 6.5) * 3, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.scale(sc, sc);
+
+    // ボタンの落ち影
+    ctx.fillStyle = 'rgba(120, 80, 38, 0.24)';
+    ctx.beginPath();
+    ctx.arc(2, 5, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 木製外縁＋パステルボタン本体
+    ctx.fillStyle = '#fff9ec';
+    ctx.strokeStyle = '#d49d5c';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 内側のカラフルミニドミノ3枚＋右向き矢印＋キラキラ星アイコン（完全文字なし）
+    const miniColors = ['#ff7d8c', '#ffd15c', '#63c8f2'];
+    for (let i = 0; i < 3; i++) {
+      ctx.save();
+      ctx.translate(-14 + i * 7, 3 - i * 2);
+      ctx.rotate(-0.18 + i * 0.2);
+      ctx.fillStyle = miniColors[i];
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      roundRectPath(ctx, -6, -11, 12, 20, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // ぷっくり丸っこい「つぎへ」矢印
+    ctx.fillStyle = '#ff9838';
+    ctx.strokeStyle = '#c96b14';
+    ctx.lineWidth = 1.8;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(8, -6);
+    ctx.lineTo(15, -6);
+    ctx.lineTo(15, -13);
+    ctx.lineTo(28, 0);
+    ctx.lineTo(15, 13);
+    ctx.lineTo(15, 6);
+    ctx.lineTo(8, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 小さなキラキラ星
+    ctx.fillStyle = '#ffd43b';
+    drawFourPointStar(ctx, -18, -16, 6.5);
+    drawFourPointStar(ctx, 13, -19, 4.5);
+
+    ctx.restore();
+  }
+
+  function drawFourPointStar(c, cx, cy, r) {
+    c.beginPath();
+    c.moveTo(cx, cy - r);
+    c.quadraticCurveTo(cx, cy, cx + r, cy);
+    c.quadraticCurveTo(cx, cy, cx, cy + r);
+    c.quadraticCurveTo(cx, cy, cx - r, cy);
+    c.quadraticCurveTo(cx, cy, cx, cy - r);
+    c.closePath();
+    c.fill();
+  }
+
+  // エフェクト類（そよ風・波紋・キラキラ・紙吹雪・光の粒）描画
+  function drawEffects() {
+    // 床の波紋リング
+    for (let i = 0; i < shockRings.length; i++) {
+      const sr = shockRings[i];
+      const p = sr.life / sr.maxLife;
+      const rad = sr.r + (sr.maxR - sr.r) * p;
+      ctx.strokeStyle = `rgba(255, 224, 110, ${(0.75 * (1 - p)).toFixed(3)})`;
+      ctx.lineWidth = 3 * (1 - p * 0.6);
+      ctx.beginPath();
+      ctx.ellipse(sr.x, sr.y, rad, rad * 0.62, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 残った大量のドミノの上を通り抜ける白いそよ風ライン
+    for (let i = 0; i < windLines.length; i++) {
+      const wl = windLines[i];
+      if (wl.progress < 0 || wl.progress > 1.25) continue;
+      const headX = 140 + wl.progress * 1020;
+      const len = 210;
+      const alpha = Math.sin(Math.min(1, Math.max(0, wl.progress / 1.15)) * Math.PI) * 0.58;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let s = 0; s <= 18; s++) {
+        const u = s / 18;
+        const px = headX - (1 - u) * len;
+        const py = wl.yBase + Math.sin(px * 0.018 + i * 2) * wl.amp;
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+
+      // 風の先端の小さなくるんカール
+      const curlX = headX;
+      const curlY = wl.yBase + Math.sin(curlX * 0.018 + i * 2) * wl.amp;
+      ctx.beginPath();
+      ctx.arc(curlX, curlY - 9, 9, Math.PI * 0.5, Math.PI * 2.1);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // キラキラ粒
+    for (let i = 0; i < sparkles.length; i++) {
+      const sp = sparkles[i];
+      const a = 1 - sp.life / sp.maxLife;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, a);
+      ctx.fillStyle = sp.color;
+      drawFourPointStar(ctx, sp.x, sp.y, sp.size * (0.6 + 0.4 * a));
+      ctx.restore();
+    }
+
+    // 紙吹雪
+    for (let i = 0; i < confetti.length; i++) {
+      const cf = confetti[i];
+      const a = Math.min(1, (1 - cf.life / cf.maxLife) * 2);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, a);
+      ctx.translate(cf.x, cf.y);
+      ctx.rotate(cf.rot);
+      ctx.fillStyle = cf.color;
+      ctx.fillRect(-cf.w * 0.5, -cf.h * 0.5, cf.w, cf.h);
+      ctx.restore();
+    }
+
+    // 窓から差すやわらかい光の粒（アンビエント）
+    for (let i = 0; i < dustMotes.length; i++) {
+      const m = dustMotes[i];
+      const pulse = 0.7 + 0.3 * Math.sin(ambientTime * 1.8 + m.phase);
+      ctx.fillStyle = `rgba(255, 252, 228, ${(m.alpha * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 画面全体の描画
+  const renderOrder = [];
+
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.save();
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. オフスクリーンキャッシュから木目フローリング＆プレイマットを高速転送
+    ctx.drawImage(bgCanvas, -200, -200);
+
+    // 2. 抜いた跡のシルエットと波頭の進行ガイド光
+    drawRemovedGapSilhouette();
+    drawWaveGuidance();
+
+    // 3. ドミノとロボットをカメラ奥行き順（Y＋Z深度ソート）で美しく立体描画
+    renderOrder.length = 0;
+    for (let i = 0; i < dominoes.length; i++) {
+      const d = dominoes[i];
+      if (d.removed) continue;
+      const isHov = (i === hoveredIndex && canPluckNow());
+      const zCenter = Math.cos(d.tilt) * 15 + d.hopZ + (isHov ? 12 : 0);
+      renderOrder.push({
+        type: 0,
+        depth: d.y * 0.62 + zCenter * 0.25,
+        dom: d,
+        isHov
+      });
+    }
+    renderOrder.push({
+      type: 1,
+      depth: robot.y * 0.62 + 10,
+      dom: null,
+      isHov: false
+    });
+
+    renderOrder.sort((a, b) => a.depth - b.depth);
+
+    for (let i = 0; i < renderOrder.length; i++) {
+      const item = renderOrder[i];
+      if (item.type === 0) {
+        drawDomino3D(item.dom, item.isHov);
+      } else {
+        drawToyRobot();
+      }
+    }
+
+    // 4. エフェクト（そよ風・キラキラ・紙吹雪・光の粒）
+    drawEffects();
+
+    // 5. コレクション飾り棚
+    drawCollectionTray();
+
+    // 6. 棚へ向かってジャンプ中の抜いたドミノ
+    drawFlyingDomino();
+
+    // 7. 右上の「つぎの模様へ」アイコンボタン
+    drawNextStageButton();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 12. 起動とメインアニメーションループ
+  // =========================================================================
+  buildBackgroundCache();
+  resizeCanvas();
+  initDustMotes();
+  setupStage(0, false);
+
+  let lastTimestamp = performance.now();
+
+  function frame(now) {
+    const rawDt = (now - lastTimestamp) / 1000;
+    lastTimestamp = now;
+    const dt = Math.max(0, Math.min(rawDt, 0.05));
+
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
