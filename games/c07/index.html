@@ -1,0 +1,4396 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title></title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1f2d5a;
+    touch-action: none;
+    overscroll-behavior: none;
+    position: fixed;
+    inset: 0;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const LOGICAL_W = 1194;
+  const LOGICAL_H = 834;
+  const HORIZON_Y = LOGICAL_H * 0.32; // 266.88px
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 3);
+  let scale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
+    canvas.width = Math.round(viewW * dpr);
+    canvas.height = Math.round(viewH * dpr);
+    scale = Math.min(viewW / LOGICAL_W, viewH / LOGICAL_H);
+    offsetX = (viewW - LOGICAL_W * scale) * 0.5;
+    offsetY = (viewH - LOGICAL_H * scale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const clamp = (v, min, max) => (v < min ? min : v > max ? max : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeOutBack = (t) => {
+    const c1 = 1.95;
+    const c3 = c1 + 1;
+    const x = clamp(t, 0, 1);
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  };
+  const easeInOutQuad = (t) => {
+    const x = clamp(t, 0, 1);
+    return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+  };
+  const easeInOutCubic = (t) => {
+    const x = clamp(t, 0, 1);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+
+  function lerpRGB(c1, c2, t) {
+    return [
+      Math.round(lerp(c1[0], c2[0], t)),
+      Math.round(lerp(c1[1], c2[1], t)),
+      Math.round(lerp(c1[2], c2[2], t))
+    ];
+  }
+  function desaturateRGB(c, amount) {
+    const lum = Math.round(c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114);
+    return [
+      Math.round(lerp(c[0], lum, amount)),
+      Math.round(lerp(c[1], lum, amount)),
+      Math.round(lerp(c[2], lum, amount))
+    ];
+  }
+  function rgbStr(c, a = 1) {
+    return a >= 0.999 ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+  }
+
+  function roundedRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  let seed = 4219;
+  function srand() {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  }
+
+  // World state
+  let worldTime = 0;
+  let completedCount = 0;
+  let desatProgress = 0; // Smoothly approaches completedCount / 3 for progressive desaturation & sky blue drop
+  let envSpeedSmooth = 1.0;
+  let worldFrozen = false;
+  let finalSequenceActive = false;
+  let finalSequenceTimer = 0;
+
+  // Point 3: Stage-by-stage dulling of motion (0 done: 100%, 1 done: 52%, 2 done: 18%, frozen: 0%)
+  function getTargetEnvSpeed() {
+    if (worldFrozen) return 0;
+    if (completedCount === 0) return 1.0;
+    if (completedCount === 1) return 0.52;
+    if (completedCount === 2) return 0.18;
+    return 0.08;
+  }
+  function getEnvSpeed() {
+    return worldFrozen ? 0 : envSpeedSmooth;
+  }
+
+  // System A: 4 Time-of-Day Stages + Point 3 progressive loss of sky blueness & plaza saturation per seated resident
+  function getTimeOfDayState(t) {
+    const skyTop1 = [156, 212, 242], skyMid1 = [196, 232, 248], skyBot1 = [230, 245, 250];
+    const skyTop2 = [48, 145, 224],  skyMid2 = [106, 190, 244], skyBot2 = [180, 226, 252];
+    const skyTop3 = [178, 72, 68],   skyMid3 = [228, 132, 74],  skyBot3 = [247, 196, 108];
+    const skyTop4 = [30, 44, 88],    skyMid4 = [56, 72, 122],   skyBot4 = [96, 100, 142];
+
+    const tint1 = [255, 248, 228, 0.08];
+    const tint2 = [255, 255, 245, 0.02];
+    const tint3 = [245, 138, 56, 0.23];
+    const tint4 = [36, 50, 98, 0.32];
+
+    const sh1 = { dx: 0.62, dy: 0.16, alpha: 0.21 };
+    const sh2 = { dx: 0.05, dy: 0.24, alpha: 0.26 };
+    const sh3 = { dx: -0.52, dy: 0.16, alpha: 0.25 };
+    const sh4 = { dx: -0.38, dy: 0.19, alpha: 0.18 };
+
+    let skyTop, skyMid, skyBot, tint, sh, livelyBoost = 1.0, workTempo = 1.0;
+
+    if (t < 25) {
+      const p = smoothstep(20, 25, t);
+      skyTop = lerpRGB(skyTop1, skyTop2, p);
+      skyMid = lerpRGB(skyMid1, skyMid2, p);
+      skyBot = lerpRGB(skyBot1, skyBot2, p);
+      tint = [...lerpRGB(tint1, tint2, p), lerp(tint1[3], tint2[3], p)];
+      sh = { dx: lerp(sh1.dx, sh2.dx, p), dy: lerp(sh1.dy, sh2.dy, p), alpha: lerp(sh1.alpha, sh2.alpha, p) };
+      livelyBoost = lerp(1.0, 1.30, p);
+      workTempo = lerp(1.10, 1.0, p);
+    } else if (t < 55) {
+      const p = smoothstep(49, 55, t);
+      skyTop = lerpRGB(skyTop2, skyTop3, p);
+      skyMid = lerpRGB(skyMid2, skyMid3, p);
+      skyBot = lerpRGB(skyBot2, skyBot3, p);
+      tint = [...lerpRGB(tint2, tint3, p), lerp(tint2[3], tint3[3], p)];
+      sh = { dx: lerp(sh2.dx, sh3.dx, p), dy: lerp(sh2.dy, sh3.dy, p), alpha: lerp(sh2.alpha, sh3.alpha, p) };
+      livelyBoost = lerp(1.30, 0.95, p);
+      workTempo = 1.0;
+    } else if (t < 85) {
+      const p = smoothstep(79, 85, t);
+      skyTop = lerpRGB(skyTop3, skyTop4, p);
+      skyMid = lerpRGB(skyMid3, skyMid4, p);
+      skyBot = lerpRGB(skyBot3, skyBot4, p);
+      tint = [...lerpRGB(tint3, tint4, p), lerp(tint3[3], tint4[3], p)];
+      sh = { dx: lerp(sh3.dx, sh4.dx, p), dy: lerp(sh3.dy, sh4.dy, p), alpha: lerp(sh3.alpha, sh4.alpha, p) };
+      livelyBoost = lerp(0.95, 0.78, p);
+      workTempo = lerp(1.0, 0.94, p);
+    } else {
+      const p = smoothstep(85, 95, t);
+      skyTop = skyTop4;
+      skyMid = skyMid4;
+      skyBot = skyBot4;
+      tint = [tint4[0], tint4[1], tint4[2], lerp(tint4[3], 0.36, p)];
+      sh = sh4;
+      livelyBoost = 0.75;
+      workTempo = 0.92;
+    }
+
+    // Point 3: Each time a resident sits down, subtly reduce sky blueness & plaza saturation
+    // desatProgress goes 0 -> 0.33 -> 0.67 -> 1.0
+    const skyLoss = desatProgress * 0.44;
+    const paleSlateTop = [174, 181, 190];
+    const paleSlateMid = [198, 203, 209];
+    const paleSlateBot = [218, 220, 222];
+    skyTop = lerpRGB(desaturateRGB(skyTop, skyLoss * 0.8), paleSlateTop, skyLoss * 0.52);
+    skyMid = lerpRGB(desaturateRGB(skyMid, skyLoss * 0.8), paleSlateMid, skyLoss * 0.48);
+    skyBot = lerpRGB(desaturateRGB(skyBot, skyLoss * 0.7), paleSlateBot, skyLoss * 0.44);
+
+    return { skyTop, skyMid, skyBot, tint, sh, livelyBoost, workTempo };
+  }
+
+  // 1. Distant Background Elements
+  const clouds = [
+    { x: 130, y: 62, scale: 1.06, speed: 15 },
+    { x: 440, y: 95, scale: 0.84, speed: 11 },
+    { x: 780, y: 54, scale: 1.16, speed: 13 },
+    { x: 1060, y: 106, scale: 0.78, speed: 9.8 }
+  ];
+
+  // 5 Houses, 10 Windows, 1 Weathervane
+  const windowLightOrder = [4, 1, 7, 2, 9, 5, 0, 8, 3, 6];
+  const houses = [
+    { x: 76,  w: 146, h: 108, wall: '#f3ead8', roof: '#c86a54', trim: '#8a6d5b', chimney: true },
+    { x: 278, w: 156, h: 122, wall: '#efe2c9', roof: '#6b8e78', trim: '#6f5a4a', chimney: false },
+    { x: 512, w: 170, h: 136, wall: '#f6efe2', roof: '#b55d4c', trim: '#7c5f4d', chimney: true, hasVane: true },
+    { x: 748, w: 152, h: 118, wall: '#eadbc2', roof: '#5d7a8c', trim: '#6b5849', chimney: false },
+    { x: 954, w: 146, h: 110, wall: '#f2e6d0', roof: '#c47c4e', trim: '#826452', chimney: true }
+  ];
+  const houseWindows = [];
+  houses.forEach((h, hi) => {
+    const wy = HORIZON_Y - h.h * 0.52;
+    for (let wi = 0; wi < 2; wi++) {
+      const idx = hi * 2 + wi;
+      const wx = h.x + h.w * (wi === 0 ? 0.28 : 0.72);
+      const orderPos = windowLightOrder.indexOf(idx);
+      houseWindows.push({
+        houseIdx: hi,
+        x: wx,
+        y: wy,
+        w: 20,
+        h: 26,
+        turnOnTime: 85 + orderPos * 1.45,
+        flickerPhase: srand() * Math.PI * 2
+      });
+    }
+  });
+
+  const weathervane = {
+    x: houses[2].x + houses[2].w * 0.5,
+    y: HORIZON_Y - houses[2].h - 46,
+    angle: 0
+  };
+
+  // 4 Street Trees
+  const trees = [
+    { x: 238, y: HORIZON_Y + 26, trunkH: 82, r: 50, phase: 0.2, hue: 0 },
+    { x: 468, y: HORIZON_Y + 24, trunkH: 88, r: 54, phase: 1.5, hue: 1 },
+    { x: 724, y: HORIZON_Y + 24, trunkH: 86, r: 52, phase: 2.8, hue: 0 },
+    { x: 944, y: HORIZON_Y + 26, trunkH: 82, r: 49, phase: 4.1, hue: 1 }
+  ];
+
+  // Midground Plaza Props + Fountain Splash Droplets (Point 3: fountain spray visibly weakens step by step)
+  const fountainDrops = [];
+  for (let i = 0; i < 18; i++) {
+    fountainDrops.push({
+      phase: (i / 18),
+      side: (i % 2 === 0 ? 1 : -1) * (0.65 + (i % 3) * 0.22),
+      size: 2.0 + (i % 3) * 0.7
+    });
+  }
+
+  const midgroundProps = {
+    pillars: [92, 348, 597, 846, 1102],
+    fountain: { x: 597, y: 374, ripplePhase: 0, sprayPhase: 0 },
+    lamps: [
+      { x: 172, y: 358, turnOn: 78 },
+      { x: 422, y: 344, turnOn: 81 },
+      { x: 804, y: 344, turnOn: 79.5 },
+      { x: 1034, y: 358, turnOn: 83 }
+    ],
+    benches: [
+      { x: 340, y: 382 },
+      { x: 868, y: 382 }
+    ],
+    shrubBeds: [
+      { x: 146, y: 426, w: 120, h: 40, variant: 0 },
+      { x: 928, y: 426, w: 118, h: 40, variant: 1 }
+    ],
+    pots: [
+      { x: 274, y: 392, size: 1.0, bushCol: '#5d9454', rimCol: '#c46f4e' },
+      { x: 404, y: 390, size: 0.88, bushCol: '#6fa35b', rimCol: '#b86245' },
+      { x: 512, y: 376, size: 0.96, bushCol: '#588c52', rimCol: '#c77352' },
+      { x: 682, y: 376, size: 0.96, bushCol: '#588c52', rimCol: '#c77352' },
+      { x: 798, y: 390, size: 0.88, bushCol: '#6fa35b', rimCol: '#b86245' },
+      { x: 936, y: 392, size: 1.0, bushCol: '#5d9454', rimCol: '#c46f4e' },
+      { x: 76,  y: 486, size: 1.08, bushCol: '#558c4e', rimCol: '#be6849' },
+      { x: 1122, y: 482, size: 1.08, bushCol: '#558c4e', rimCol: '#be6849' }
+    ]
+  };
+
+  // 2 Butterflies around the interactive flowerbed
+  const butterflies = [
+    { cx: 295, cy: 520, rx: 68, ry: 32, t: 0.4, speed: 1.35, wingPhase: 0, color: '#f9d667', accent: '#e88b4d', x: 295, y: 520 },
+    { cx: 335, cy: 545, rx: 56, ry: 26, t: 2.9, speed: 1.15, wingPhase: 1.8, color: '#f7b2ad', accent: '#d96b70', x: 335, y: 545 }
+  ];
+
+  // Point 1 Fix: Fine Cobblestone Tiles blended into a soft, calm warm beige with joint contrast reduced to ~30% so tools pop unmistakably!
+  const TILE_COLS = 26;
+  const TILE_ROWS = 15;
+  const tiles = [];
+
+  function plazaRowY(rowFrac) {
+    return HORIZON_Y + Math.pow(rowFrac, 1.22) * (LOGICAL_H - HORIZON_Y);
+  }
+  function plazaPoint(colFrac, rowFrac) {
+    const y = plazaRowY(rowFrac);
+    const topMargin = 22;
+    const botMargin = -56;
+    const leftX = lerp(topMargin, botMargin, Math.pow(rowFrac, 1.14));
+    const rightX = LOGICAL_W - leftX;
+    const x = lerp(leftX, rightX, colFrac);
+    return { x, y };
+  }
+
+  // Gentle pale warm beige tones with tight variation so background is tranquil and low-contrast
+  const stoneBasePalettes = [
+    [219, 211, 197],
+    [216, 208, 194],
+    [222, 214, 200],
+    [214, 206, 192],
+    [220, 212, 198],
+    [217, 209, 195]
+  ];
+
+  for (let r = 0; r < TILE_ROWS; r++) {
+    const rf0 = r / TILE_ROWS;
+    const rf1 = (r + 1) / TILE_ROWS;
+    const stagger = (r % 2 === 1) ? 0.24 : -0.24;
+    for (let c = 0; c < TILE_COLS; c++) {
+      const cf0 = clamp((c + stagger * 0.4) / TILE_COLS, 0, 1);
+      const cf1 = clamp((c + 1 + stagger * 0.4) / TILE_COLS, 0, 1);
+      const p0 = plazaPoint(cf0, rf0);
+      const p1 = plazaPoint(cf1, rf0);
+      const p2 = plazaPoint(cf1, rf1);
+      const p3 = plazaPoint(cf0, rf1);
+      const pal = stoneBasePalettes[Math.floor(srand() * stoneBasePalettes.length)];
+      const shade = (srand() - 0.5) * 5;
+      tiles.push({
+        row: r,
+        col: c,
+        pts: [p0, p1, p2, p3],
+        cx: (p0.x + p1.x + p2.x + p3.x) * 0.25,
+        cy: (p0.y + p1.y + p2.y + p3.y) * 0.25,
+        color: [
+          clamp(Math.round(pal[0] + shade), 198, 234),
+          clamp(Math.round(pal[1] + shade), 190, 226),
+          clamp(Math.round(pal[2] + shade), 178, 214)
+        ],
+        shine: 0,
+        shineTriggerTime: -1,
+        gleamDone: false
+      });
+    }
+  }
+
+  // Left Zone: Watering (8% ~ 35%)
+  const flowerbed = {
+    x: 242,
+    y: 590,
+    w: 170,
+    h: 78
+  };
+  const flowerColors = [
+    { petal: '#f05b54', wiltPetal: '#b8766e', center: '#ffd95e' },
+    { petal: '#f7a236', wiltPetal: '#ba8e57', center: '#fff094' },
+    { petal: '#e8729a', wiltPetal: '#b07689', center: '#ffe078' },
+    { petal: '#f5c23d', wiltPetal: '#b89f5c', center: '#d9653b' },
+    { petal: '#eb5e55', wiltPetal: '#b5726b', center: '#ffe26a' },
+    { petal: '#f28941', wiltPetal: '#b8835e', center: '#fff1a3' }
+  ];
+
+  // 4 of 6 flowers start unmistakably wilted & drooping
+  const initialAges = [25.0, 2.5, 23.8, 24.6, 22.8, 5.0];
+  const flowers = [];
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 3; col++) {
+      const idx = row * 3 + col;
+      const fx = flowerbed.x + 31 + col * 54 + (row === 1 ? -4 : 4);
+      const fy = flowerbed.y + 8 + row * 30;
+      const age = initialAges[idx];
+      flowers.push({
+        idx,
+        row,
+        col,
+        x: fx,
+        y: fy,
+        age,
+        wilt: clamp((age - 8) / 15, 0, 1),
+        bloomBoost: 0,
+        chainDelay: -1,
+        colors: flowerColors[idx],
+        swayPhase: srand() * Math.PI * 2
+      });
+    }
+  }
+  const flowersLeftToRight = [...flowers].sort((a, b) => a.x - b.x);
+
+  const waterDrops = [];
+
+  // Center Zone: Sweeping (36% ~ 64%)
+  const dustpan = {
+    x: 458,
+    y: 654,
+    collectedVisual: 0
+  };
+
+  const leafColors = ['#e07b2d', '#cf5829', '#e8a22e', '#c24e25', '#db8b2c'];
+  const leafWellSpacedCoords = [
+    { x: 492, y: 552 }, { x: 548, y: 542 }, { x: 608, y: 548 }, { x: 666, y: 544 }, { x: 720, y: 556 },
+    { x: 484, y: 596 }, { x: 584, y: 590 }, { x: 644, y: 586 }, { x: 700, y: 598 }, { x: 734, y: 606 },
+    { x: 500, y: 648 }, { x: 566, y: 646 }, { x: 622, y: 644 }, { x: 676, y: 638 }, { x: 728, y: 648 },
+    { x: 526, y: 690 }, { x: 592, y: 694 }, { x: 656, y: 688 }
+  ];
+  const leaves = [];
+  for (let i = 0; i < 18; i++) {
+    const onGround = i < 16;
+    const treeSrc = trees[i % 4];
+    const gx = leafWellSpacedCoords[i].x + (srand() - 0.5) * 10;
+    const gy = leafWellSpacedCoords[i].y + (srand() - 0.5) * 8;
+    leaves.push({
+      id: i,
+      state: onGround ? 'ground' : 'canopy',
+      x: onGround ? gx : treeSrc.x + (srand() - 0.5) * 35,
+      y: onGround ? gy : treeSrc.y - treeSrc.trunkH - 10,
+      homeSlotX: gx,
+      homeSlotY: gy,
+      startX: gx,
+      startY: gy,
+      targetX: gx,
+      targetY: gy,
+      rot: srand() * Math.PI * 2,
+      scale: 1.05 + srand() * 0.22,
+      color: leafColors[i % leafColors.length],
+      timer: 0,
+      duration: 1.8,
+      chainDelay: 0,
+      swirlSign: i % 2 === 0 ? 1 : -1
+    });
+  }
+  let windLeafTimer = 2.6;
+  const windTrails = [];
+
+  // Right Zone: Carrying Crates (65% ~ 92%)
+  const shelf = {
+    x: 1006,
+    y: 468,
+    w: 96,
+    h: 178,
+    slots: [
+      { x: 1030, y: 618 },
+      { x: 1074, y: 618 },
+      { x: 1030, y: 564 },
+      { x: 1074, y: 564 },
+      { x: 1052, y: 510 }
+    ]
+  };
+
+  const crateStackPositions = [
+    { x: 774, y: 656 },
+    { x: 810, y: 656 },
+    { x: 790, y: 622 },
+    { x: 768, y: 688 },
+    { x: 806, y: 688 }
+  ];
+
+  const crates = [];
+  for (let i = 0; i < 5; i++) {
+    crates.push({
+      id: i,
+      state: 'ground',
+      x: crateStackPositions[i].x,
+      y: crateStackPositions[i].y,
+      startX: crateStackPositions[i].x,
+      startY: crateStackPositions[i].y,
+      targetX: crateStackPositions[i].x,
+      targetY: crateStackPositions[i].y,
+      rot: 0,
+      slotIdx: i,
+      timer: 0,
+      chainDelay: 0,
+      bouncePop: 0
+    });
+  }
+
+  // Point 1 Fix: Interactive Tools scaled 1.4x larger, higher saturation, soft white halo rim & grounded contact shadow!
+  const tools = {
+    can: {
+      id: 'can',
+      zoneIdx: 0,
+      scale: 1.42,
+      homeX: 198,
+      homeY: 642,
+      x: 198,
+      y: 642,
+      rot: 0,
+      state: 'idle',
+      abandonedX: 334,
+      abandonedY: 722,
+      fallTimer: 0,
+      pourTilt: 0
+    },
+    broom: {
+      id: 'broom',
+      zoneIdx: 1,
+      scale: 1.38,
+      homeX: 528,
+      homeY: 626,
+      x: 528,
+      y: 626,
+      rot: -0.18,
+      state: 'idle',
+      abandonedX: 688,
+      abandonedY: 726,
+      fallTimer: 0,
+      sweepDist: 0,
+      lastSweepX: 0,
+      lastSweepY: 0
+    },
+    cart: {
+      id: 'cart',
+      zoneIdx: 2,
+      scale: 1.40,
+      homeX: 866,
+      homeY: 664,
+      x: 866,
+      y: 664,
+      rot: 0,
+      state: 'idle',
+      abandonedX: 794,
+      abandonedY: 734,
+      fallTimer: 0,
+      touchedCrates: false,
+      wheelAngle: 0
+    }
+  };
+
+  // 3 Residents (~208px tall, Point 2: 1.26x expressive head, clear elbow-jointed arms & open-palm -> clenched-fist silhouette!)
+  const residents = [
+    {
+      id: 0,
+      role: 'water',
+      homeX: 142,
+      homeY: 612,
+      x: 142,
+      y: 612,
+      facing: 1,
+      done: false,
+      doneTime: 0,
+      breathPhase: 0.3,
+      blinkTimer: 2.1,
+      cycleTimer: 1.4,
+      cyclePhase: 'wait',
+      phaseTimer: 0,
+      targetPlantIdx: 0,
+      nextPlantCursor: 0,
+      reachingForStolen: false,
+      reachTargetX: 198,
+      reachTargetY: 598,
+      emptyGrabTriggered: false,
+      lookNeighborTimer: 0,
+      lookNeighborX: 0,
+      handX: 174,
+      handY: 535,
+      shadowPoolScale: 0,
+      shadowPoolAlpha: 0
+    },
+    {
+      id: 1,
+      role: 'sweep',
+      homeX: 604,
+      homeY: 604,
+      x: 604,
+      y: 604,
+      facing: -1,
+      done: false,
+      doneTime: 0,
+      breathPhase: 1.9,
+      blinkTimer: 3.4,
+      cycleTimer: 0.9,
+      cyclePhase: 'wait',
+      phaseTimer: 0,
+      sweepTargets: [],
+      reachingForStolen: false,
+      reachTargetX: 528,
+      reachTargetY: 572,
+      emptyGrabTriggered: false,
+      lookNeighborTimer: 0,
+      lookNeighborX: 0,
+      handX: 568,
+      handY: 530,
+      shadowPoolScale: 0,
+      shadowPoolAlpha: 0
+    },
+    {
+      id: 2,
+      role: 'carry',
+      homeX: 924,
+      homeY: 614,
+      x: 924,
+      y: 614,
+      facing: -1,
+      done: false,
+      doneTime: 0,
+      breathPhase: 3.6,
+      blinkTimer: 1.5,
+      cycleTimer: 1.8,
+      cyclePhase: 'wait',
+      phaseTimer: 0,
+      activeCrateIdx: -1,
+      reachingForStolen: false,
+      reachTargetX: 866,
+      reachTargetY: 596,
+      emptyGrabTriggered: false,
+      lookNeighborTimer: 0,
+      lookNeighborX: 0,
+      handX: 888,
+      handY: 540,
+      shadowPoolScale: 0,
+      shadowPoolAlpha: 0
+    }
+  ];
+
+  // Point 3 Fix:
+  // 1) Plaques fly directly from the completed chore site along a dramatic high arc and snap ("パチン!") onto the angled stack at top-right!
+  const plaques = [];
+  const plaqueStackAngles = [
+    { angle: -0.075, ox: 0,   oy: 0 },
+    { angle:  0.088, ox: -12, oy: 10 },
+    { angle: -0.032, ox: 9,   oy: 20 }
+  ];
+  const plaqueSnapRings = []; // Crisp non-symbolic wooden snap shockwave / sparkle motes on landing
+
+  // 2) Multi-toned blossom petals (soft blush pink, warm cream, pale sakura, pure ivory) with organic notched petal shape!
+  const petals = [];
+  const MAX_DRAG_PETALS = 78;
+  let dragPetalCount = 0;
+  let dragPetalEmitAcc = 0;
+
+  const petalPalette = [
+    { fill: '#fffdf9', base: '#f7e6b5', stroke: 'rgba(218, 210, 198, 0.72)' }, // Pure ivory white
+    { fill: '#fde2e6', base: '#f5b8c4', stroke: 'rgba(224, 182, 190, 0.75)' }, // Soft sakura pink
+    { fill: '#fff5dc', base: '#f2d594', stroke: 'rgba(222, 204, 168, 0.75)' }, // Warm cream
+    { fill: '#fbd4dc', base: '#ee9fb0', stroke: 'rgba(216, 168, 178, 0.75)' }, // Delicate blush pink
+    { fill: '#fefaf0', base: '#f5dfa6', stroke: 'rgba(218, 208, 188, 0.72)' }  // Pale vanilla cream
+  ];
+
+  function pickPetalLandingTarget(originX, originY, isBurst, forcedZoneIdx) {
+    const r = Math.random();
+
+    if (isBurst && forcedZoneIdx !== undefined) {
+      const targetRes = residents[forcedZoneIdx];
+      if (r < 0.56) {
+        const onKnee = Math.random() < 0.34;
+        const spreadX = onKnee ? 38 : 78;
+        const spreadY = onKnee ? 15 : 22;
+        return {
+          x: targetRes.homeX + (Math.random() - 0.5) * spreadX + targetRes.facing * (onKnee ? 12 : 16),
+          y: targetRes.homeY + (onKnee ? -24 : 6) + (Math.random() - 0.5) * spreadY,
+          layer: onKnee ? 'onResident' : 'ground'
+        };
+      }
+      if (r < 0.88) {
+        if (forcedZoneIdx === 0) {
+          return {
+            x: flowerbed.x - 12 + Math.random() * (flowerbed.w + 24),
+            y: flowerbed.y + flowerbed.h - 1 + (Math.random() - 0.5) * 18,
+            layer: 'ground'
+          };
+        } else if (forcedZoneIdx === 1) {
+          return {
+            x: dustpan.x - 20 + Math.random() * 140,
+            y: dustpan.y + 8 + (Math.random() - 0.5) * 26,
+            layer: 'ground'
+          };
+        } else {
+          return {
+            x: shelf.x - 24 + Math.random() * (shelf.w + 40),
+            y: shelf.y + shelf.h + 2 + (Math.random() - 0.5) * 20,
+            layer: 'ground'
+          };
+        }
+      }
+    }
+
+    const seated = residents.filter(res => res.done);
+    if (seated.length > 0 && r < 0.42) {
+      const targetRes = seated[Math.floor(Math.random() * seated.length)];
+      const onKnee = Math.random() < 0.35;
+      return {
+        x: targetRes.x + (Math.random() - 0.5) * (onKnee ? 38 : 70) + targetRes.facing * 12,
+        y: targetRes.y + (onKnee ? -24 : 6) + (Math.random() - 0.5) * 18,
+        layer: onKnee ? 'onResident' : 'ground'
+      };
+    }
+
+    const nearTiles = tiles.filter(tl => Math.abs(tl.cx - originX) < 150 && Math.abs(tl.cy - Math.max(originY, 490)) < 120);
+    const tile = nearTiles.length > 0
+      ? nearTiles[Math.floor(Math.random() * nearTiles.length)]
+      : tiles[Math.floor(Math.random() * tiles.length)];
+    const edgeIdx = Math.floor(Math.random() * 4);
+    const pA = tile.pts[edgeIdx];
+    const pB = tile.pts[(edgeIdx + 1) % 4];
+    const t = Math.random();
+    return {
+      x: clamp(lerp(pA.x, pB.x, t), 36, LOGICAL_W - 36),
+      y: clamp(lerp(pA.y, pB.y, t), HORIZON_Y + 80, LOGICAL_H - 18),
+      layer: 'ground'
+    };
+  }
+
+  function spawnPetal(x, y, isBurst, forcedZoneIdx) {
+    if (!isBurst && dragPetalCount >= MAX_DRAG_PETALS) return;
+    if (!isBurst) dragPetalCount++;
+
+    const land = pickPetalLandingTarget(x, y, isBurst, forcedZoneIdx);
+    const duration = isBurst ? (0.78 + Math.random() * 0.68) : (0.82 + Math.random() * 0.60);
+    const burstAngle = -Math.PI * (0.12 + Math.random() * 0.76);
+    const burstSpeed = isBurst ? (72 + Math.random() * 145) : (14 + Math.random() * 32);
+    const col = petalPalette[Math.floor(Math.random() * petalPalette.length)];
+
+    petals.push({
+      x,
+      y,
+      startX: x,
+      startY: y,
+      vx: Math.cos(burstAngle) * burstSpeed + (Math.random() - 0.5) * 36,
+      vy: Math.sin(burstAngle) * burstSpeed - (isBurst ? 52 : 10),
+      landX: land.x,
+      landY: land.y,
+      layer: land.layer,
+      t: 0,
+      duration,
+      landed: false,
+      rot: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 5.2,
+      flutterPhase: Math.random() * Math.PI * 2,
+      size: 6.4 + Math.random() * 3.5,
+      col
+    });
+  }
+
+  const chains = {
+    water: { active: false, timer: 0, done: false },
+    sweep: { active: false, timer: 0, done: false },
+    carry: { active: false, timer: 0, done: false }
+  };
+
+  // Player's White Gloved Hand (~8% of screen height = ~66px, placed in clear open space)
+  const HAND_INIT_X = 412;
+  const HAND_INIT_Y = 754;
+  const playerHand = {
+    x: HAND_INIT_X,
+    y: HAND_INIT_Y,
+    targetX: HAND_INIT_X,
+    targetY: HAND_INIT_Y,
+    vx: 0,
+    vy: 0,
+    tilt: 0,
+    isDown: false,
+    grabbedTool: null,
+    pointerId: null,
+    grabAnim: 0
+  };
+
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: clamp((clientX - offsetX) / scale, 0, LOGICAL_W),
+      y: clamp((clientY - offsetY) / scale, 0, LOGICAL_H)
+    };
+  }
+
+  function tryGrabTool(lx, ly) {
+    if (worldFrozen) return null;
+    // Generous hit radii matched to the 1.4x enlarged tools
+    const candidates = [
+      { tool: tools.can, res: residents[0], hitYOffset: -10, radius: 84 },
+      { tool: tools.broom, res: residents[1], hitYOffset: -30, radius: 88 },
+      { tool: tools.cart, res: residents[2], hitYOffset: -18, radius: 92 }
+    ];
+    let best = null;
+    let bestDist = Infinity;
+    for (const c of candidates) {
+      if (c.res.done) continue;
+      if (c.tool.state === 'chainAnim' || c.tool.state === 'abandoned') continue;
+      const d = Math.hypot(lx - c.tool.x, ly - (c.tool.y + c.hitYOffset));
+      if (d < c.radius && d < bestDist) {
+        bestDist = d;
+        best = c;
+      }
+    }
+    if (!best) return null;
+
+    const tool = best.tool;
+    const res = best.res;
+
+    if (tool.id === 'cart') {
+      crates.forEach(cr => {
+        if (cr.state === 'onCart') {
+          cr.state = 'ground';
+          cr.x = tool.x - 20;
+          cr.y = tool.y - 10;
+        }
+      });
+      tool.touchedCrates = Math.hypot(tool.x - 792, tool.y - 656) < 110;
+    }
+    if (tool.id === 'broom') {
+      tool.sweepDist = 0;
+      tool.lastSweepX = lx;
+      tool.lastSweepY = ly;
+      leaves.forEach(lf => {
+        if (lf.state === 'sweeping') lf.state = 'ground';
+      });
+    }
+    if (tool.id === 'can') {
+      tool.pourTilt = 0;
+    }
+
+    // Immediate reaching posture with open spread fingers ("パー") anticipating their tool!
+    res.reachingForStolen = true;
+    res.reachTargetX = tool.x;
+    res.reachTargetY = tool.y - 24;
+    res.facing = (tool.x >= res.x) ? 1 : -1;
+    res.lookNeighborTimer = 0;
+
+    tool.state = 'dragged';
+    return tool;
+  }
+
+  function releaseGrabbedTool() {
+    const tool = playerHand.grabbedTool;
+    if (!tool) return;
+    playerHand.grabbedTool = null;
+
+    const res = residents[tool.zoneIdx];
+    if (res.done || tool.state === 'chainAnim') {
+      abandonToolToCobbles(tool);
+    } else {
+      tool.state = 'idle';
+      res.reachingForStolen = false;
+      res.cyclePhase = 'wait';
+      res.cycleTimer = Math.min(res.cycleTimer, 1.0);
+    }
+  }
+
+  function abandonToolToCobbles(tool) {
+    if (tool.state === 'abandoned') return;
+    tool.state = 'abandoned';
+    tool.startX = tool.x;
+    tool.startY = tool.y;
+    const res = residents[tool.zoneIdx];
+    const distFromRes = Math.hypot(tool.x - res.homeX, tool.y - res.homeY);
+    if (distFromRes > 120 && tool.y > HORIZON_Y + 210 && tool.y < LOGICAL_H - 45 && tool.x > 75 && tool.x < LOGICAL_W - 75) {
+      tool.abandonedX = tool.x;
+      tool.abandonedY = clamp(tool.y + 24, HORIZON_Y + 220, LOGICAL_H - 48);
+    }
+    tool.fallTimer = 0;
+  }
+
+  function notifyNeighborsOfSitDown(seatedIdx) {
+    const seatedX = residents[seatedIdx].x;
+    residents.forEach((r, idx) => {
+      if (idx !== seatedIdx && !r.done && !r.reachingForStolen) {
+        r.lookNeighborTimer = 1.75;
+        r.lookNeighborX = seatedX;
+      }
+    });
+  }
+
+  // Point 3 Fix: Launch plaque directly from the completed work site (`originX, originY`) flying to the top-right stack and snapping in ("パチン!")
+  function addPlaqueFromSite(type, originX, originY) {
+    const idx = plaques.length;
+    if (idx >= 3) return;
+    const cfg = plaqueStackAngles[idx];
+    plaques.push({
+      type,
+      originX,
+      originY,
+      flight: 0,       // 0..1 flight progress from work site to top-right stack
+      snapped: false,
+      snapBounce: 0,   // Crisp "パチン!" recoil on stack impact
+      popGlow: 0,
+      angle: cfg.angle,
+      startAngle: (idx % 2 === 0 ? -0.42 : 0.38),
+      ox: cfg.ox,
+      oy: cfg.oy
+    });
+  }
+
+  function markResidentPreempted(zoneIdx, plaqueType, burstX, burstY) {
+    const res = residents[zoneIdx];
+    if (res.done) return;
+    res.done = true;
+    res.doneTime = 0;
+    res.emptyGrabTriggered = true;
+    res.reachingForStolen = false;
+    completedCount++;
+
+    // Burst 50 multi-toned pink/cream/white blossom petals
+    for (let i = 0; i < 50; i++) {
+      const fromResSide = i < 25;
+      const sx = fromResSide ? (res.x + (Math.random() - 0.5) * 60) : (burstX + (Math.random() - 0.5) * 85);
+      const sy = fromResSide ? (res.y - 45 + (Math.random() - 0.5) * 40) : (burstY + (Math.random() - 0.5) * 45);
+      spawnPetal(sx, sy, true, zoneIdx);
+    }
+
+    addPlaqueFromSite(plaqueType, burstX, burstY - 18);
+    notifyNeighborsOfSitDown(zoneIdx);
+
+    if (completedCount === 3) {
+      finalSequenceActive = true;
+      finalSequenceTimer = 0;
+    }
+  }
+
+  function triggerWateringChain(tool) {
+    if (chains.water.done || chains.water.active) return;
+    chains.water.active = true;
+    chains.water.timer = 0;
+    tool.pourTilt = 0.72;
+
+    const spoutX = tool.x + 42;
+    const spoutY = tool.y - 8;
+    for (let i = 0; i < 24; i++) {
+      const frac = i / 23;
+      const ang = lerp(-2.35, -0.65, frac);
+      const spd = 140 + (i % 3) * 34;
+      waterDrops.push({
+        x: spoutX,
+        y: spoutY,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        life: 0,
+        maxLife: 0.48 + (i % 4) * 0.08,
+        r: 3.0 + (i % 2) * 1.1
+      });
+    }
+
+    flowersLeftToRight.forEach((fl, i) => {
+      fl.chainDelay = i * 0.07;
+    });
+
+    markResidentPreempted(0, 'water', flowerbed.x + flowerbed.w * 0.5, flowerbed.y + 10);
+  }
+
+  function triggerSweepingChain(tool) {
+    if (chains.sweep.done || chains.sweep.active) return;
+    chains.sweep.active = true;
+    chains.sweep.timer = 0;
+
+    windTrails.push({
+      x0: clamp(tool.x + 80, 520, 740),
+      y0: clamp(tool.y, 560, 700),
+      x1: dustpan.x + 12,
+      y1: dustpan.y - 6,
+      t: 0,
+      duration: 0.95
+    });
+
+    const sortedLeaves = [...leaves].sort((a, b) => b.x - a.x);
+    sortedLeaves.forEach((lf, i) => {
+      if (lf.state === 'canopy' || lf.state === 'collected') {
+        lf.x = 520 + (i % 6) * 38 + (Math.random() - 0.5) * 16;
+        lf.y = 540 + Math.floor(i / 6) * 52;
+      }
+      lf.state = 'sucking';
+      lf.startX = lf.x;
+      lf.startY = lf.y;
+      lf.timer = 0;
+      lf.duration = 0.44;
+      lf.chainDelay = i * 0.04;
+    });
+
+    tiles.forEach(tl => {
+      tl.shineTriggerTime = (tl.col / TILE_COLS) * 0.65 + (tl.row / TILE_ROWS) * 0.14;
+    });
+
+    markResidentPreempted(1, 'sweep', 595, 615);
+  }
+
+  function triggerCarryingChain(tool) {
+    if (chains.carry.done || chains.carry.active) return;
+    chains.carry.active = true;
+    chains.carry.timer = 0;
+
+    crates.forEach((cr, i) => {
+      if (cr.state === 'inShelf') {
+        cr.startX = cr.x - 36;
+        cr.startY = cr.y + 18;
+      } else {
+        cr.startX = cr.x;
+        cr.startY = cr.y;
+      }
+      cr.state = 'chainToCart';
+      cr.slotIdx = i;
+      cr.timer = 0;
+      cr.chainDelay = i * 0.07;
+    });
+
+    markResidentPreempted(2, 'carry', shelf.x + shelf.w * 0.5, shelf.y + shelf.h * 0.45);
+  }
+
+  // Input Handling
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (playerHand.pointerId !== null && playerHand.pointerId !== e.pointerId) return;
+    playerHand.pointerId = e.pointerId;
+    playerHand.isDown = true;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+    playerHand.targetX = pt.x;
+    playerHand.targetY = pt.y;
+
+    if (!worldFrozen) {
+      const grabbed = tryGrabTool(pt.x, pt.y);
+      if (grabbed) {
+        playerHand.grabbedTool = grabbed;
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    if (playerHand.pointerId !== null && e.pointerId !== playerHand.pointerId) return;
+    const pt = clientToLogical(e.clientX, e.clientY);
+    playerHand.targetX = pt.x;
+    playerHand.targetY = pt.y;
+  }, { passive: false });
+
+  function onPointerEnd(e) {
+    e.preventDefault();
+    if (playerHand.pointerId !== null && e.pointerId !== playerHand.pointerId) return;
+    playerHand.isDown = false;
+    playerHand.pointerId = null;
+    if (!worldFrozen && playerHand.grabbedTool) {
+      releaseGrabbedTool();
+    }
+  }
+  canvas.addEventListener('pointerup', onPointerEnd, { passive: false });
+  canvas.addEventListener('pointercancel', onPointerEnd, { passive: false });
+  window.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+  window.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+
+  // Simulation Updates
+  function updatePlayerHand(dt) {
+    const prevX = playerHand.x;
+
+    if (playerHand.isDown && playerHand.grabbedTool) {
+      const k = 1 - Math.exp(-38 * dt);
+      playerHand.x = lerp(playerHand.x, playerHand.targetX, k);
+      playerHand.y = lerp(playerHand.y, playerHand.targetY, k);
+    } else if (playerHand.isDown) {
+      const k = 1 - Math.exp(-22 * dt);
+      playerHand.x = lerp(playerHand.x, playerHand.targetX, k);
+      playerHand.y = lerp(playerHand.y, playerHand.targetY, k);
+    } else {
+      const k = 1 - Math.exp(-14 * dt);
+      playerHand.x = lerp(playerHand.x, playerHand.targetX, k);
+      playerHand.y = lerp(playerHand.y, playerHand.targetY, k);
+    }
+
+    const vx = (playerHand.x - prevX) / Math.max(dt, 0.001);
+    const targetTilt = clamp(vx * 0.00045, -0.26, 0.26);
+    playerHand.tilt = lerp(playerHand.tilt, targetTilt, 1 - Math.exp(-14 * dt));
+
+    const targetGrab = (playerHand.isDown || playerHand.grabbedTool) ? 1 : 0;
+    playerHand.grabAnim = lerp(playerHand.grabAnim, targetGrab, 1 - Math.exp(-18 * dt));
+  }
+
+  function updateDraggedToolAndTriggers(dt) {
+    const tool = playerHand.grabbedTool;
+    if (!tool) return;
+
+    const moveSpeed = Math.hypot(playerHand.x - tool.x, playerHand.y - tool.y) / Math.max(dt, 0.001);
+    dragPetalEmitAcc += dt * (moveSpeed > 15 ? 17.5 : 7.5);
+    while (dragPetalEmitAcc >= 1) {
+      dragPetalEmitAcc -= 1;
+      spawnPetal(
+        playerHand.x + (Math.random() - 0.5) * 22,
+        playerHand.y + (Math.random() - 0.5) * 18,
+        false
+      );
+    }
+
+    tool.x = playerHand.x;
+    tool.y = playerHand.y + 12;
+
+    const res = residents[tool.zoneIdx];
+
+    if (tool.id === 'can' && !res.done) {
+      if (tool.x > flowerbed.x - 42 && tool.x < flowerbed.x + flowerbed.w + 30 &&
+          tool.y > flowerbed.y - 95 && tool.y < flowerbed.y + flowerbed.h + 28) {
+        triggerWateringChain(tool);
+      }
+    } else if (tool.id === 'broom' && !res.done) {
+      if (tool.x > 420 && tool.x < 780 && tool.y > 490 && tool.y < 775) {
+        const d = Math.hypot(tool.x - tool.lastSweepX, tool.y - tool.lastSweepY);
+        tool.sweepDist += d;
+        tool.rot = clamp((tool.x - tool.lastSweepX) * 0.03, -0.45, 0.45);
+        if (tool.sweepDist > 58) {
+          triggerSweepingChain(tool);
+        }
+      }
+      tool.lastSweepX = tool.x;
+      tool.lastSweepY = tool.y;
+    } else if (tool.id === 'cart' && !res.done) {
+      const prevX = tool.lastX || tool.x;
+      tool.wheelAngle += (tool.x - prevX) * 0.07;
+      tool.lastX = tool.x;
+      if (tool.x > 725 && tool.x < 915 && tool.y > 545 && tool.y < 745) {
+        tool.touchedCrates = true;
+      }
+      if (tool.touchedCrates && tool.x > 905 && tool.y > 460 && tool.y < 750) {
+        triggerCarryingChain(tool);
+      }
+    }
+
+    if (res.done) {
+      tool.holdAfterDone = (tool.holdAfterDone || 0) + dt;
+      if (tool.holdAfterDone > 0.70) {
+        playerHand.grabbedTool = null;
+        abandonToolToCobbles(tool);
+      }
+    }
+  }
+
+  function updateChainsAndTools(dt) {
+    if (chains.water.active) {
+      chains.water.timer += dt;
+      flowersLeftToRight.forEach((fl) => {
+        if (fl.chainDelay >= 0 && chains.water.timer >= fl.chainDelay) {
+          fl.chainDelay = -1;
+          fl.age = 0;
+          fl.bloomBoost = 1.15;
+        }
+      });
+      flowers.forEach(fl => {
+        if (fl.chainDelay < 0) {
+          fl.wilt = lerp(fl.wilt, 0, 1 - Math.exp(-18 * dt));
+          fl.bloomBoost = lerp(fl.bloomBoost, 0.36, 1 - Math.exp(-4.5 * dt));
+        }
+      });
+      if (chains.water.timer > 0.78) {
+        chains.water.active = false;
+        chains.water.done = true;
+      }
+    } else if (chains.water.done) {
+      flowers.forEach(fl => {
+        fl.wilt = 0;
+        fl.age = 0;
+      });
+    }
+
+    if (chains.sweep.active) {
+      chains.sweep.timer += dt;
+      let allIn = true;
+      leaves.forEach(lf => {
+        if (lf.state === 'sucking') {
+          if (chains.sweep.timer >= lf.chainDelay) {
+            lf.timer += dt;
+            const p = clamp(lf.timer / lf.duration, 0, 1);
+            const ep = easeInOutQuad(p);
+            const swirl = Math.sin(p * Math.PI) * 44 * lf.swirlSign;
+            lf.x = lerp(lf.startX, dustpan.x + 10, ep) + swirl * (1 - p);
+            lf.y = lerp(lf.startY, dustpan.y - 4, ep) - Math.sin(p * Math.PI) * 32;
+            lf.rot += dt * 11;
+            if (p >= 1) {
+              lf.state = 'collected';
+              dustpan.collectedVisual = Math.min(18, dustpan.collectedVisual + 1);
+            } else {
+              allIn = false;
+            }
+          } else {
+            allIn = false;
+          }
+        }
+      });
+      if (allIn && chains.sweep.timer > 1.15) {
+        chains.sweep.active = false;
+        chains.sweep.done = true;
+      }
+    }
+
+    if (chains.sweep.active || chains.sweep.done) {
+      tiles.forEach(tl => {
+        if (tl.shineTriggerTime >= 0) {
+          tl.shineTriggerTime -= dt;
+          if (tl.shineTriggerTime <= 0) {
+            tl.shineTriggerTime = -1;
+            tl.shine = 1.0;
+            tl.gleamDone = true;
+          }
+        } else if (tl.gleamDone) {
+          tl.shine = lerp(tl.shine, 0.34, 1 - Math.exp(-3.2 * dt));
+        }
+      });
+    }
+
+    if (chains.carry.active) {
+      chains.carry.timer += dt;
+      let allShelved = true;
+      const cartMidX = clamp(tools.cart.x, 860, 965);
+      const cartMidY = clamp(tools.cart.y - 20, 600, 660);
+
+      crates.forEach(cr => {
+        if (cr.state === 'chainToCart') {
+          allShelved = false;
+          if (chains.carry.timer >= cr.chainDelay) {
+            cr.timer += dt;
+            const p = clamp(cr.timer / 0.24, 0, 1);
+            cr.x = lerp(cr.startX, cartMidX + (cr.slotIdx - 2) * 5, p);
+            cr.y = lerp(cr.startY, cartMidY - cr.slotIdx * 4, p) - Math.sin(p * Math.PI) * 38;
+            cr.rot = Math.sin(p * Math.PI) * 0.16;
+            if (p >= 1) {
+              cr.state = 'chainToShelf';
+              cr.startX = cr.x;
+              cr.startY = cr.y;
+              cr.timer = 0;
+            }
+          }
+        } else if (cr.state === 'chainToShelf') {
+          allShelved = false;
+          cr.timer += dt;
+          const slot = shelf.slots[cr.slotIdx];
+          const p = clamp(cr.timer / 0.28, 0, 1);
+          const ep = easeOutCubic(p);
+          cr.x = lerp(cr.startX, slot.x, ep);
+          cr.y = lerp(cr.startY, slot.y, ep) - Math.sin(p * Math.PI) * 42;
+          cr.rot = (1 - ep) * -0.14;
+          if (p >= 1) {
+            cr.state = 'inShelf';
+            cr.x = slot.x;
+            cr.y = slot.y;
+            cr.rot = 0;
+            cr.bouncePop = 1.0;
+          }
+        } else if (cr.state === 'inShelf') {
+          cr.bouncePop = lerp(cr.bouncePop, 0, 1 - Math.exp(-12 * dt));
+        }
+      });
+
+      if (allShelved && chains.carry.timer > 0.9) {
+        chains.carry.active = false;
+        chains.carry.done = true;
+      }
+    } else if (chains.carry.done) {
+      crates.forEach(cr => {
+        cr.bouncePop = lerp(cr.bouncePop, 0, 1 - Math.exp(-12 * dt));
+      });
+    }
+
+    // Abandoned tools
+    Object.values(tools).forEach(tool => {
+      if (tool.state === 'abandoned') {
+        tool.fallTimer = Math.min(1, tool.fallTimer + dt * 2.4);
+        const p = easeOutCubic(tool.fallTimer);
+        tool.x = lerp(tool.startX, tool.abandonedX, p);
+        tool.y = lerp(tool.startY, tool.abandonedY, p) - Math.sin(p * Math.PI) * 18;
+        const targetRot = tool.id === 'can' ? 1.18 : (tool.id === 'broom' ? 1.44 : -0.34);
+        tool.rot = lerp(tool.rot, targetRot, p);
+        if (tool.id === 'can') tool.pourTilt = lerp(tool.pourTilt, 0.3, p);
+      } else if (tool.state === 'idle') {
+        const k = 1 - Math.exp(-10 * dt);
+        tool.x = lerp(tool.x, tool.homeX, k);
+        tool.y = lerp(tool.y, tool.homeY, k);
+        const homeRot = tool.id === 'broom' ? -0.18 : 0;
+        tool.rot = lerp(tool.rot, homeRot, k);
+        if (tool.id === 'can') tool.pourTilt = lerp(tool.pourTilt, 0, k);
+      }
+    });
+
+    // Point 3 Fix: Plaques flying from the completed chore site & snapping ("パチン!") onto the top-right stack
+    const baseW = 126, baseH = 132;
+    const anchorX = LOGICAL_W - 28 - baseW * 0.5;
+    const anchorY = 24 + baseH * 0.5;
+
+    plaques.forEach((pl, idx) => {
+      if (pl.flight < 1) {
+        pl.flight = Math.min(1, pl.flight + dt * 1.42); // ~0.70s dramatic visible flight across screen
+        if (pl.flight >= 1 && !pl.snapped) {
+          pl.snapped = true;
+          pl.snapBounce = 1.0;
+          pl.popGlow = 1.0;
+          // Jolt underneath plaques slightly too when new card snaps on top!
+          for (let j = 0; j < idx; j++) {
+            plaques[j].snapBounce = 0.55;
+          }
+          // Expanding warm snap ring around the stack
+          plaqueSnapRings.push({
+            x: anchorX + pl.ox,
+            y: anchorY + pl.oy,
+            t: 0,
+            duration: 0.42
+          });
+        }
+      } else {
+        pl.snapBounce = Math.max(0, pl.snapBounce - dt * 3.6);
+        pl.popGlow = Math.max(0, pl.popGlow - dt * 1.4);
+      }
+    });
+
+    for (let i = plaqueSnapRings.length - 1; i >= 0; i--) {
+      plaqueSnapRings[i].t += dt;
+      if (plaqueSnapRings[i].t >= plaqueSnapRings[i].duration) {
+        plaqueSnapRings.splice(i, 1);
+      }
+    }
+
+    // Water drops
+    for (let i = waterDrops.length - 1; i >= 0; i--) {
+      const d = waterDrops[i];
+      d.life += dt;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.vy += 420 * dt;
+      if (d.life >= d.maxLife) {
+        waterDrops.splice(i, 1);
+      }
+    }
+
+    // Wind swirl trails
+    for (let i = windTrails.length - 1; i >= 0; i--) {
+      windTrails[i].t += dt;
+      if (windTrails[i].t >= windTrails[i].duration) {
+        windTrails.splice(i, 1);
+      }
+    }
+
+    // Multi-toned petals falling & settling permanently
+    for (let i = 0; i < petals.length; i++) {
+      const pt = petals[i];
+      if (pt.landed) continue;
+      pt.t += dt;
+      const p = clamp(pt.t / pt.duration, 0, 1);
+      const flutter = Math.sin(pt.t * 5.6 + pt.flutterPhase) * 16 * (1 - p);
+
+      const arcX = pt.startX + pt.vx * pt.t * (1 - p * 0.7);
+      const arcY = pt.startY + pt.vy * pt.t * (1 - p * 0.55) + 125 * pt.t * pt.t * 0.35;
+      pt.x = lerp(arcX, pt.landX, p * p) + flutter;
+      pt.y = lerp(arcY, pt.landY, easeInOutQuad(p));
+      pt.rot += pt.rotSpeed * dt * (1 - p * 0.5);
+
+      if (p >= 1) {
+        pt.landed = true;
+        pt.x = pt.landX;
+        pt.y = pt.landY;
+      }
+    }
+  }
+
+  function updateResidentsAndCycles(dt, tod) {
+    const tempo = tod.workTempo;
+
+    if (!residents[0].done && !chains.water.active && !chains.water.done) {
+      flowers.forEach(fl => {
+        fl.age += dt;
+        fl.wilt = clamp((fl.age - 8.0) / 15.0, 0, 1);
+        fl.bloomBoost = lerp(fl.bloomBoost, 0, 1 - Math.exp(-3 * dt));
+        fl.swayPhase += dt * 1.6;
+      });
+    }
+
+    if (!residents[1].done && !chains.sweep.active && !chains.sweep.done) {
+      windLeafTimer += dt;
+      if (windLeafTimer >= 6.0) {
+        windLeafTimer = 0;
+        const groundOrFalling = leaves.filter(l => l.state === 'ground' || l.state === 'falling');
+        const canopyPool = leaves.filter(l => l.state === 'canopy' || l.state === 'collected');
+        const wantCount = groundOrFalling.length <= 13 ? 3 : 2;
+        const spawnCount = Math.min(wantCount, canopyPool.length, Math.max(0, 18 - groundOrFalling.length));
+        for (let k = 0; k < spawnCount; k++) {
+          const lf = canopyPool[k];
+          const tr = trees[Math.floor(Math.random() * 4)];
+          lf.state = 'falling';
+          lf.startX = tr.x + (Math.random() - 0.5) * 44;
+          lf.startY = tr.y - tr.trunkH - 12;
+          lf.x = lf.startX;
+          lf.y = lf.startY;
+          lf.targetX = lf.homeSlotX + (Math.random() - 0.5) * 18;
+          lf.targetY = lf.homeSlotY + (Math.random() - 0.5) * 14;
+          lf.timer = 0;
+          lf.duration = 2.1 + Math.random() * 0.6;
+          if (dustpan.collectedVisual > 0) dustpan.collectedVisual--;
+        }
+      }
+
+      leaves.forEach(lf => {
+        if (lf.state === 'falling') {
+          lf.timer += dt;
+          const p = clamp(lf.timer / lf.duration, 0, 1);
+          lf.x = lerp(lf.startX, lf.targetX, p) + Math.sin(p * Math.PI * 3) * 22 * (1 - p);
+          lf.y = lerp(lf.startY, lf.targetY, easeInOutQuad(p));
+          lf.rot += dt * 2.2;
+          if (p >= 1) {
+            lf.state = 'ground';
+            lf.x = lf.targetX;
+            lf.y = lf.targetY;
+          }
+        } else if (lf.state === 'sweeping') {
+          lf.timer += dt;
+          const p = clamp(lf.timer / 0.55, 0, 1);
+          lf.x = lerp(lf.startX, dustpan.x + 12, easeOutCubic(p));
+          lf.y = lerp(lf.startY, dustpan.y - 2, easeOutCubic(p)) - Math.sin(p * Math.PI) * 10;
+          lf.rot += dt * 5;
+          if (p >= 1) {
+            lf.state = 'collected';
+            dustpan.collectedVisual = Math.min(8, dustpan.collectedVisual + 1);
+          }
+        }
+      });
+    }
+
+    residents.forEach((res) => {
+      res.breathPhase += dt * 2.2;
+      res.blinkTimer -= dt;
+      if (res.blinkTimer < -0.14) {
+        res.blinkTimer = 2.4 + Math.random() * 2.8;
+      }
+
+      if (res.done) {
+        res.doneTime += dt;
+        if (res.doneTime < 4.0) {
+          const sitP = smoothstep(0.72, 1.85, res.doneTime);
+          res.shadowPoolScale = lerp(0.0, 1.0, sitP);
+          res.shadowPoolAlpha = lerp(0.0, 0.36, sitP);
+        } else if (res.doneTime < 12.0) {
+          const p2 = smoothstep(4.0, 9.5, res.doneTime);
+          res.shadowPoolScale = lerp(1.0, 1.30, p2);
+          res.shadowPoolAlpha = lerp(0.36, 0.45, p2);
+        } else {
+          const p3 = smoothstep(12.0, 16.5, res.doneTime);
+          res.shadowPoolScale = lerp(1.30, 1.60, p3);
+          res.shadowPoolAlpha = lerp(0.45, 0.58, p3);
+        }
+        return;
+      }
+
+      if (res.reachingForStolen) {
+        res.x = lerp(res.x, res.homeX + res.facing * 14, 1 - Math.exp(-6 * dt));
+        res.handX = lerp(res.handX, res.reachTargetX, 1 - Math.exp(-10 * dt));
+        res.handY = lerp(res.handY, res.reachTargetY, 1 - Math.exp(-10 * dt));
+        return;
+      }
+
+      if (res.lookNeighborTimer > 0) {
+        res.lookNeighborTimer -= dt;
+        res.facing = (res.lookNeighborX >= res.x) ? 1 : -1;
+        res.handX = lerp(res.handX, res.x + res.facing * 20, 1 - Math.exp(-7 * dt));
+        res.handY = lerp(res.handY, res.y - 80, 1 - Math.exp(-7 * dt));
+        return;
+      }
+
+      if (res.role === 'water') {
+        updateWaterResident(res, dt * tempo);
+      } else if (res.role === 'sweep') {
+        updateSweepResident(res, dt * tempo);
+      } else if (res.role === 'carry') {
+        updateCarryResident(res, dt * tempo);
+      }
+    });
+  }
+
+  function updateWaterResident(res, dt) {
+    const can = tools.can;
+    if (can.state === 'dragged') return;
+
+    if (res.cyclePhase === 'wait') {
+      res.facing = 1;
+      res.x = lerp(res.x, res.homeX, 1 - Math.exp(-6 * dt));
+      res.handX = lerp(res.handX, res.x + 22, 1 - Math.exp(-8 * dt));
+      res.handY = lerp(res.handY, res.y - 78, 1 - Math.exp(-8 * dt));
+      res.cycleTimer += dt;
+      if (res.cycleTimer >= 1.65) {
+        res.cycleTimer = 0;
+        let bestIdx = res.nextPlantCursor % 6;
+        let maxAge = -1;
+        for (let i = 0; i < 6; i++) {
+          const idx = (res.nextPlantCursor + i) % 6;
+          if (flowers[idx].age > maxAge) {
+            maxAge = flowers[idx].age;
+            bestIdx = idx;
+          }
+        }
+        res.targetPlantIdx = bestIdx;
+        res.nextPlantCursor = (bestIdx + 1) % 6;
+        res.cyclePhase = 'reach';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'reach') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.65, 0, 1);
+      res.facing = 1;
+      res.x = lerp(res.homeX, can.homeX - 38, p);
+      res.handX = lerp(res.x + 22, can.homeX - 8, easeOutCubic(p));
+      res.handY = lerp(res.y - 78, can.homeY - 26, easeOutCubic(p));
+      if (p >= 1) {
+        can.state = 'resident';
+        res.cyclePhase = 'moveToPlant';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'moveToPlant') {
+      res.phaseTimer += dt;
+      const fl = flowers[res.targetPlantIdx];
+      const standX = clamp(fl.x - 70, 155, 310);
+      const p = clamp(res.phaseTimer / 0.95, 0, 1);
+      const ep = easeInOutQuad(p);
+      res.x = lerp(can.homeX - 38, standX, ep);
+      can.x = res.x + 42;
+      can.y = lerp(can.homeY, fl.y - 44, ep);
+      can.pourTilt = lerp(0, 0.25, ep);
+      res.handX = can.x - 14;
+      res.handY = can.y - 22;
+      if (p >= 1) {
+        res.cyclePhase = 'pour';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'pour') {
+      res.phaseTimer += dt;
+      const fl = flowers[res.targetPlantIdx];
+      can.x = res.x + 42;
+      can.y = fl.y - 46;
+      can.pourTilt = lerp(0.25, 0.62, clamp(res.phaseTimer / 0.3, 0, 1));
+      res.handX = can.x - 14;
+      res.handY = can.y - 22;
+
+      if (Math.random() < dt * 18) {
+        waterDrops.push({
+          x: can.x + 36,
+          y: can.y - 2,
+          vx: 24 + (Math.random() - 0.5) * 18,
+          vy: 15 + Math.random() * 25,
+          life: 0,
+          maxLife: 0.34,
+          r: 2.6
+        });
+      }
+      fl.age = lerp(fl.age, 0, 1 - Math.exp(-7 * dt));
+      fl.wilt = lerp(fl.wilt, 0, 1 - Math.exp(-9 * dt));
+      fl.bloomBoost = lerp(fl.bloomBoost, 0.32, 1 - Math.exp(-8 * dt));
+
+      if (res.phaseTimer >= 1.05) {
+        fl.age = 0;
+        fl.wilt = 0;
+        res.cyclePhase = 'returnTool';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'returnTool') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.85, 0, 1);
+      const ep = easeInOutQuad(p);
+      res.x = lerp(res.x, res.homeX, ep);
+      can.x = lerp(can.x, can.homeX, ep);
+      can.y = lerp(can.y, can.homeY, ep);
+      can.pourTilt = lerp(can.pourTilt, 0, ep);
+      res.handX = can.x - 14;
+      res.handY = can.y - 22;
+      if (p >= 1) {
+        can.state = 'idle';
+        res.cyclePhase = 'wait';
+        res.cycleTimer = 0;
+      }
+    }
+  }
+
+  function updateSweepResident(res, dt) {
+    const broom = tools.broom;
+    if (broom.state === 'dragged') return;
+
+    if (res.cyclePhase === 'wait') {
+      res.facing = -1;
+      res.x = lerp(res.x, res.homeX, 1 - Math.exp(-6 * dt));
+      res.handX = lerp(res.handX, res.x - 22, 1 - Math.exp(-8 * dt));
+      res.handY = lerp(res.handY, res.y - 80, 1 - Math.exp(-8 * dt));
+      res.cycleTimer += dt;
+      if (res.cycleTimer >= 1.25) {
+        res.cycleTimer = 0;
+        const groundLeaves = leaves.filter(l => l.state === 'ground');
+        if (groundLeaves.length > 0) {
+          groundLeaves.sort((a, b) => a.x - b.x);
+          const count = groundLeaves.length > 14 ? 3 : 2;
+          res.sweepTargets = groundLeaves.slice(0, Math.min(count, groundLeaves.length));
+          res.cyclePhase = 'reach';
+          res.phaseTimer = 0;
+        }
+      }
+    } else if (res.cyclePhase === 'reach') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.55, 0, 1);
+      res.facing = -1;
+      res.x = lerp(res.homeX, broom.homeX + 40, p);
+      res.handX = lerp(res.x - 22, broom.homeX + 8, easeOutCubic(p));
+      res.handY = lerp(res.y - 80, broom.homeY - 56, easeOutCubic(p));
+      if (p >= 1) {
+        broom.state = 'resident';
+        res.cyclePhase = 'sweepStroke';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'sweepStroke') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 1.45, 0, 1);
+      const targetLeaf = res.sweepTargets[0];
+      const workX = targetLeaf ? clamp(targetLeaf.x + 40, 515, 700) : 575;
+      res.x = lerp(res.x, workX, 1 - Math.exp(-7 * dt));
+      const strokeOsc = Math.sin(p * Math.PI * 3) * 22;
+      broom.x = res.x - 32 + strokeOsc;
+      broom.y = res.y + 8;
+      broom.rot = -0.15 + strokeOsc * 0.012;
+      res.handX = broom.x + 8;
+      res.handY = broom.y - 60;
+
+      if (res.phaseTimer > 0.75 && res.sweepTargets.length > 0) {
+        const currentGround = leaves.filter(l => l.state === 'ground').length;
+        const allowCount = Math.max(1, currentGround - 12);
+        const toSweep = res.sweepTargets.splice(0, allowCount);
+        toSweep.forEach(lf => {
+          if (lf.state === 'ground') {
+            lf.state = 'sweeping';
+            lf.startX = lf.x;
+            lf.startY = lf.y;
+            lf.timer = 0;
+          }
+        });
+        res.sweepTargets = [];
+      }
+
+      if (p >= 1) {
+        res.cyclePhase = 'returnTool';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'returnTool') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.75, 0, 1);
+      const ep = easeInOutQuad(p);
+      res.x = lerp(res.x, res.homeX, ep);
+      broom.x = lerp(broom.x, broom.homeX, ep);
+      broom.y = lerp(broom.y, broom.homeY, ep);
+      broom.rot = lerp(broom.rot, -0.18, ep);
+      res.handX = broom.x + 8;
+      res.handY = broom.y - 60;
+      if (p >= 1) {
+        broom.state = 'idle';
+        res.cyclePhase = 'wait';
+        res.cycleTimer = 0;
+      }
+    }
+  }
+
+  function updateCarryResident(res, dt) {
+    const cart = tools.cart;
+    if (cart.state === 'dragged') return;
+
+    if (res.cyclePhase === 'wait') {
+      res.facing = -1;
+      res.x = lerp(res.x, res.homeX, 1 - Math.exp(-6 * dt));
+      res.handX = lerp(res.handX, res.x - 20, 1 - Math.exp(-8 * dt));
+      res.handY = lerp(res.handY, res.y - 78, 1 - Math.exp(-8 * dt));
+      res.cycleTimer += dt;
+      if (res.cycleTimer >= 1.45) {
+        res.cycleTimer = 0;
+        const groundCrate = crates.find(c => c.state === 'ground');
+        if (groundCrate) {
+          res.activeCrateIdx = groundCrate.id;
+          res.cyclePhase = 'reach';
+          res.phaseTimer = 0;
+        } else {
+          res.cyclePhase = 'resetShelf';
+          res.phaseTimer = 0;
+        }
+      }
+    } else if (res.cyclePhase === 'reach') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.65, 0, 1);
+      res.facing = -1;
+      res.x = lerp(res.homeX, cart.homeX + 46, p);
+      res.handX = lerp(res.x - 20, cart.homeX + 34, easeOutCubic(p));
+      res.handY = lerp(res.y - 78, cart.homeY - 54, easeOutCubic(p));
+      if (p >= 1) {
+        cart.state = 'resident';
+        res.cyclePhase = 'loadCrate';
+        res.phaseTimer = 0;
+        const cr = crates[res.activeCrateIdx];
+        if (cr) {
+          cr.startX = cr.x;
+          cr.startY = cr.y;
+        }
+      }
+    } else if (res.cyclePhase === 'loadCrate') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.75, 0, 1);
+      const cr = crates[res.activeCrateIdx];
+      if (cr && cr.state === 'ground') {
+        cr.x = lerp(cr.startX, cart.x - 6, easeOutCubic(p));
+        cr.y = lerp(cr.startY, cart.y - 28, easeOutCubic(p)) - Math.sin(p * Math.PI) * 20;
+        if (p >= 1) {
+          cr.state = 'onCart';
+        }
+      }
+      res.handX = cart.x + 34;
+      res.handY = cart.y - 54;
+      if (p >= 1) {
+        res.cyclePhase = 'pushToShelf';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'pushToShelf') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 1.35, 0, 1);
+      const ep = easeInOutQuad(p);
+      res.facing = 1;
+      const prevCartX = cart.x;
+      cart.x = lerp(cart.homeX, 956, ep);
+      cart.wheelAngle += (cart.x - prevCartX) * 0.07;
+      res.x = cart.x - 50;
+      res.handX = cart.x - 32;
+      res.handY = cart.y - 54;
+
+      const cr = crates[res.activeCrateIdx];
+      if (cr && cr.state === 'onCart') {
+        cr.x = cart.x - 2;
+        cr.y = cart.y - 28;
+      }
+      if (p >= 1) {
+        res.cyclePhase = 'placeInShelf';
+        res.phaseTimer = 0;
+        if (cr) {
+          cr.startX = cr.x;
+          cr.startY = cr.y;
+        }
+      }
+    } else if (res.cyclePhase === 'placeInShelf') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 0.70, 0, 1);
+      const cr = crates[res.activeCrateIdx];
+      if (cr) {
+        const slot = shelf.slots[cr.slotIdx];
+        cr.x = lerp(cr.startX, slot.x, easeOutCubic(p));
+        cr.y = lerp(cr.startY, slot.y, easeOutCubic(p)) - Math.sin(p * Math.PI) * 18;
+        if (p >= 1) {
+          cr.state = 'inShelf';
+          cr.x = slot.x;
+          cr.y = slot.y;
+        }
+      }
+      res.handX = lerp(cart.x - 14, shelf.x, Math.sin(p * Math.PI));
+      res.handY = lerp(cart.y - 50, shelf.y + 90, Math.sin(p * Math.PI));
+      if (p >= 1) {
+        res.cyclePhase = 'returnEmpty';
+        res.phaseTimer = 0;
+      }
+    } else if (res.cyclePhase === 'returnEmpty') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 1.10, 0, 1);
+      const ep = easeInOutQuad(p);
+      res.facing = -1;
+      const prevCartX = cart.x;
+      cart.x = lerp(956, cart.homeX, ep);
+      cart.wheelAngle += (cart.x - prevCartX) * 0.07;
+      res.x = lerp(910, res.homeX, ep);
+      res.handX = cart.x + 34;
+      res.handY = cart.y - 54;
+      if (p >= 1) {
+        cart.state = 'idle';
+        res.cyclePhase = 'wait';
+        res.cycleTimer = 0;
+      }
+    } else if (res.cyclePhase === 'resetShelf') {
+      res.phaseTimer += dt;
+      const p = clamp(res.phaseTimer / 2.4, 0, 1);
+      cart.state = 'resident';
+      if (p < 0.35) {
+        const sub = p / 0.35;
+        res.facing = 1;
+        const prevX = cart.x;
+        cart.x = lerp(cart.homeX, 956, easeInOutQuad(sub));
+        cart.wheelAngle += (cart.x - prevX) * 0.07;
+        res.x = cart.x - 50;
+        res.handX = cart.x - 32;
+        res.handY = cart.y - 54;
+      } else if (p < 0.75) {
+        const sub = (p - 0.35) / 0.40;
+        res.facing = -1;
+        const prevX = cart.x;
+        cart.x = lerp(956, cart.homeX, easeInOutQuad(sub));
+        cart.wheelAngle += (cart.x - prevX) * 0.07;
+        res.x = cart.x + 46;
+        res.handX = cart.x + 34;
+        res.handY = cart.y - 54;
+        crates.forEach((cr, idx) => {
+          cr.state = 'returning';
+          cr.x = cart.x - 6 + (idx % 2) * 12;
+          cr.y = cart.y - 26 - Math.floor(idx / 2) * 16;
+        });
+      } else {
+        const sub = (p - 0.75) / 0.25;
+        crates.forEach((cr, idx) => {
+          cr.x = lerp(cart.x - 6, crateStackPositions[idx].x, easeOutCubic(sub));
+          cr.y = lerp(cart.y - 28, crateStackPositions[idx].y, easeOutCubic(sub));
+        });
+        res.x = lerp(cart.x + 46, res.homeX, sub);
+        if (p >= 1) {
+          crates.forEach((cr, idx) => {
+            cr.state = 'ground';
+            cr.x = crateStackPositions[idx].x;
+            cr.y = crateStackPositions[idx].y;
+          });
+          cart.state = 'idle';
+          res.cyclePhase = 'wait';
+          res.cycleTimer = 0;
+        }
+      }
+    }
+  }
+
+  function updateEnvironment(dt, tod) {
+    // Smoothly approach progressive stillness & desaturation per seated resident
+    envSpeedSmooth = lerp(envSpeedSmooth, getTargetEnvSpeed(), 1 - Math.exp(-3.2 * dt));
+    const targetDesat = completedCount / 3;
+    desatProgress = lerp(desatProgress, targetDesat, 1 - Math.exp(-2.4 * dt));
+
+    const envMul = getEnvSpeed();
+    const lively = tod.livelyBoost;
+
+    clouds.forEach(cl => {
+      cl.x += cl.speed * envMul * lively * dt;
+      if (cl.x > LOGICAL_W + 130) cl.x = -130;
+    });
+
+    weathervane.angle += dt * 1.45 * envMul;
+    midgroundProps.fountain.ripplePhase += dt * 3.4 * envMul;
+    midgroundProps.fountain.sprayPhase += dt * 2.1 * envMul;
+
+    trees.forEach(tr => {
+      tr.phase += dt * 1.85 * envMul;
+    });
+
+    butterflies.forEach(bf => {
+      bf.t += dt * bf.speed * envMul * lively;
+      bf.wingPhase += dt * 16.0 * envMul * lively;
+      bf.x = bf.cx + Math.cos(bf.t) * bf.rx;
+      bf.y = bf.cy + Math.sin(bf.t * 2) * bf.ry * 0.65 + Math.sin(bf.t) * 10;
+    });
+
+    houseWindows.forEach(w => {
+      w.flickerPhase += dt * 3.8 * Math.max(envMul, 0.25);
+    });
+  }
+
+  // ==================== RENDERING ====================
+
+  function drawSkyAndDistantView(tod) {
+    const bleedX = -320;
+    const bleedW = LOGICAL_W + 640;
+    const bleedTop = -240;
+
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, HORIZON_Y);
+    skyGrad.addColorStop(0, rgbStr(tod.skyTop));
+    skyGrad.addColorStop(0.58, rgbStr(tod.skyMid));
+    skyGrad.addColorStop(1, rgbStr(tod.skyBot));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(bleedX, bleedTop, bleedW, HORIZON_Y - bleedTop + 2);
+
+    if (worldTime < 88) {
+      const sunX = worldTime < 25 ? 160 : (worldTime < 55 ? 597 : 1020);
+      const sunY = worldTime < 25 ? 85 : (worldTime < 55 ? 36 : 110);
+      const glowR = worldTime < 55 ? 260 : 340;
+      const g = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, glowR);
+      const glowStrength = (1 - desatProgress * 0.45);
+      const col = worldTime < 52
+        ? `rgba(255,252,232,${(0.34 * glowStrength).toFixed(3)})`
+        : `rgba(255,186,105,${(0.38 * glowStrength).toFixed(3)})`;
+      g.addColorStop(0, col);
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(bleedX, bleedTop, bleedW, HORIZON_Y - bleedTop);
+    }
+
+    // 4 Clouds
+    clouds.forEach(cl => {
+      ctx.save();
+      ctx.translate(cl.x, cl.y);
+      ctx.scale(cl.scale, cl.scale);
+      const cloudAlpha = worldTime > 82 ? 0.42 : lerp(0.88, 0.72, desatProgress);
+      const cloudTint = worldTime > 52 && worldTime < 86
+        ? (desatProgress > 0.5 ? '#ead8c5' : '#ffe4c4')
+        : (worldTime >= 86 ? '#7d88b0' : (desatProgress > 0.3 ? '#f4f5f6' : '#ffffff'));
+      ctx.fillStyle = cloudTint;
+      ctx.globalAlpha = cloudAlpha;
+      ctx.beginPath();
+      ctx.arc(0, 0, 24, 0, Math.PI * 2);
+      ctx.arc(22, -6, 20, 0, Math.PI * 2);
+      ctx.arc(-22, 3, 17, 0, Math.PI * 2);
+      ctx.arc(40, 4, 15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Distant hills
+    ctx.fillStyle = worldTime > 80 ? '#445675' : (worldTime > 52 ? '#9c8b6e' : '#9fc299');
+    ctx.beginPath();
+    ctx.moveTo(bleedX, HORIZON_Y);
+    ctx.quadraticCurveTo(220, HORIZON_Y - 58, 540, HORIZON_Y - 28);
+    ctx.quadraticCurveTo(880, HORIZON_Y - 64, LOGICAL_W + 320, HORIZON_Y - 18);
+    ctx.lineTo(LOGICAL_W + 320, HORIZON_Y + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = worldTime > 80 ? '#3a5448' : '#6f9964';
+    for (let hx = 10; hx < LOGICAL_W; hx += 38) {
+      ctx.beginPath();
+      ctx.arc(hx, HORIZON_Y - 4, 18 + (hx % 3) * 3, Math.PI, 0);
+      ctx.fill();
+    }
+
+    // 5 Distant Houses + 1 Weathervane
+    houses.forEach((h) => {
+      const baseY = HORIZON_Y;
+      const topY = baseY - h.h * 0.58;
+      const peakY = baseY - h.h;
+
+      if (h.chimney) {
+        ctx.fillStyle = '#9e5847';
+        ctx.fillRect(h.x + h.w * 0.74, peakY + 8, 16, 36);
+        ctx.fillStyle = '#7d4335';
+        ctx.fillRect(h.x + h.w * 0.74 - 2, peakY + 6, 20, 5);
+      }
+
+      ctx.fillStyle = h.wall;
+      ctx.fillRect(h.x, topY, h.w, baseY - topY);
+
+      ctx.fillStyle = 'rgba(70, 52, 40, 0.08)';
+      if (tod.sh.dx >= 0) {
+        ctx.fillRect(h.x + h.w * 0.62, topY, h.w * 0.38, baseY - topY);
+      } else {
+        ctx.fillRect(h.x, topY, h.w * 0.38, baseY - topY);
+      }
+
+      ctx.fillStyle = h.trim;
+      ctx.fillRect(h.x, topY, h.w, 4);
+      roundedRectPath(ctx, h.x + h.w * 0.5 - 10, baseY - 30, 20, 30, 8);
+      ctx.fill();
+
+      ctx.fillStyle = h.roof;
+      ctx.beginPath();
+      ctx.moveTo(h.x - 10, topY + 3);
+      ctx.lineTo(h.x + h.w * 0.5, peakY);
+      ctx.lineTo(h.x + h.w + 10, topY + 3);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(55,35,25,0.22)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      if (h.hasVane) {
+        drawWeathervane(h.x + h.w * 0.5, peakY);
+      }
+    });
+
+    // 10 Windows
+    houseWindows.forEach(w => {
+      const litAmount = smoothstep(w.turnOnTime, w.turnOnTime + 0.9, worldTime);
+      const flicker = 0.93 + Math.sin(w.flickerPhase) * 0.07;
+
+      if (litAmount > 0.01) {
+        const halo = ctx.createRadialGradient(w.x, w.y, 3, w.x, w.y, 36);
+        halo.addColorStop(0, `rgba(255, 194, 92, ${(0.42 * litAmount * flicker).toFixed(3)})`);
+        halo.addColorStop(1, 'rgba(255, 170, 60, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(w.x, w.y, 36, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#6e5646';
+      roundedRectPath(ctx, w.x - w.w * 0.5 - 2, w.y - w.h * 0.5 - 2, w.w + 4, w.h + 4, 4);
+      ctx.fill();
+
+      const dayGlass = worldTime > 55 ? [125, 128, 152] : [156, 196, 218];
+      const nightGlow = [255, 196, 88];
+      const paneCol = lerpRGB(dayGlass, nightGlow, litAmount);
+      ctx.fillStyle = rgbStr(paneCol);
+      roundedRectPath(ctx, w.x - w.w * 0.5, w.y - w.h * 0.5, w.w, w.h, 3);
+      ctx.fill();
+
+      if (litAmount > 0.1) {
+        ctx.fillStyle = `rgba(255, 242, 185, ${(0.55 * litAmount * flicker).toFixed(3)})`;
+        ctx.fillRect(w.x - w.w * 0.35, w.y - w.h * 0.35, w.w * 0.7, w.h * 0.7);
+      }
+
+      ctx.fillStyle = '#6e5646';
+      ctx.fillRect(w.x - 1, w.y - w.h * 0.5, 2, w.h);
+      ctx.fillRect(w.x - w.w * 0.5, w.y - 1, w.w, 2);
+    });
+  }
+
+  function drawWeathervane(px, peakY) {
+    const envMul = getEnvSpeed();
+    const swayX = Math.sin(weathervane.angle) * (0.25 + 0.75 * Math.max(envMul, 0.18));
+
+    ctx.save();
+    ctx.translate(px, peakY);
+    ctx.strokeStyle = '#4a433f';
+    ctx.fillStyle = '#4a433f';
+    ctx.lineWidth = 2.4;
+
+    ctx.beginPath();
+    ctx.moveTo(0, 2);
+    ctx.lineTo(0, -34);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(0, -14, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(0, -28);
+    ctx.scale(swayX >= 0 ? Math.max(0.28, swayX) : Math.min(-0.28, swayX), 1);
+
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-14, 4);
+    ctx.lineTo(14, 4);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(-15, 4, 2.5, 0, Math.PI * 2);
+    ctx.arc(15, 4, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.ellipse(1, -3, 7, 5, -0.15, 0, Math.PI * 2);
+    ctx.arc(7, -8, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(-5, -4);
+    ctx.quadraticCurveTo(-15, -14, -13, -2);
+    ctx.quadraticCurveTo(-10, -6, -5, -1);
+    ctx.fill();
+    ctx.fillStyle = '#9e473b';
+    ctx.beginPath();
+    ctx.arc(7.5, -12, 2.2, 0, Math.PI * 2);
+    ctx.arc(5.5, -11.2, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // Point 1 Fix: Pale warm beige stone ground with joint line opacity dropped to ~30% so tools & characters stand out Effortlessly!
+  function drawCobblestonePlaza(tod) {
+    const bleedX = -320;
+    const bleedW = LOGICAL_W + 640;
+
+    // Warm pale beige base (close to tile color so joints are ~30% subtle)
+    ctx.fillStyle = '#dad1c0';
+    ctx.fillRect(bleedX, HORIZON_Y, bleedW, LOGICAL_H - HORIZON_Y + 300);
+
+    const medX = 597;
+    const medY = 472;
+
+    for (let i = 0; i < tiles.length; i++) {
+      const tl = tiles[i];
+      const p = tl.pts;
+
+      // Subtle joint gap; filled over pale beige base + soft 0.28-alpha joint stroke
+      const inset = 0.036;
+      const ip0 = { x: lerp(p[0].x, tl.cx, inset), y: lerp(p[0].y, tl.cy, inset) };
+      const ip1 = { x: lerp(p[1].x, tl.cx, inset), y: lerp(p[1].y, tl.cy, inset) };
+      const ip2 = { x: lerp(p[2].x, tl.cx, inset), y: lerp(p[2].y, tl.cy, inset) };
+      const ip3 = { x: lerp(p[3].x, tl.cx, inset), y: lerp(p[3].y, tl.cy, inset) };
+
+      let r = tl.color[0];
+      let g = tl.color[1];
+      let b = tl.color[2];
+
+      const ellDist = Math.hypot((tl.cx - medX) * 0.72, (tl.cy - medY) * 1.45);
+      if ((ellDist > 165 && ellDist < 192) || (ellDist > 75 && ellDist < 94)) {
+        r = clamp(r + 6, 0, 255);
+        g = clamp(g + 3, 0, 255);
+        b = clamp(b - 3, 0, 255);
+      }
+
+      if (tl.shine > 0.005) {
+        const boost = tl.shine * 36;
+        r = clamp(Math.round(r + boost), 0, 255);
+        g = clamp(Math.round(g + boost), 0, 255);
+        b = clamp(Math.round(b + boost * 1.04), 0, 255);
+      }
+
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.beginPath();
+      ctx.moveTo(ip0.x, ip0.y);
+      ctx.lineTo(ip1.x, ip1.y);
+      ctx.lineTo(ip2.x, ip2.y);
+      ctx.lineTo(ip3.x, ip3.y);
+      ctx.closePath();
+      ctx.fill();
+
+      // Very soft beige joint outline (~30% of former dark mortar contrast)
+      ctx.strokeStyle = 'rgba(168, 156, 138, 0.24)';
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+
+      // Delicate highlight when polished
+      if (tl.shine > 0.06) {
+        ctx.strokeStyle = `rgba(255, 255, 252, ${(tl.shine * 0.52).toFixed(3)})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(ip3.x, ip3.y);
+        ctx.lineTo(ip0.x, ip0.y);
+        ctx.lineTo(ip1.x, ip1.y);
+        ctx.stroke();
+
+        ctx.fillStyle = `rgba(255, 255, 255, ${(tl.shine * 0.30).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(lerp(ip0.x, ip1.x, 0.18), lerp(ip0.y, ip1.y, 0.18));
+        ctx.lineTo(lerp(ip0.x, ip1.x, 0.48), lerp(ip0.y, ip1.y, 0.48));
+        ctx.lineTo(lerp(ip3.x, ip2.x, 0.32), lerp(ip3.y, ip2.y, 0.32));
+        ctx.lineTo(lerp(ip3.x, ip2.x, 0.06), lerp(ip3.y, ip2.y, 0.06));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // House shadows cast across back edge of plaza
+    houses.forEach(h => {
+      const shX = tod.sh.dx * h.h * 0.65;
+      const shY = Math.max(12, tod.sh.dy * h.h * 0.85);
+      ctx.fillStyle = `rgba(48, 42, 54, ${(tod.sh.alpha * 0.48).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(h.x, HORIZON_Y + 2);
+      ctx.lineTo(h.x + h.w, HORIZON_Y + 2);
+      ctx.lineTo(h.x + h.w + shX, HORIZON_Y + 2 + shY);
+      ctx.lineTo(h.x + shX, HORIZON_Y + 2 + shY);
+      ctx.closePath();
+      ctx.fill();
+    });
+  }
+
+  function drawBackBalustradeAndTrees(tod) {
+    const bleedX = -120;
+    const bleedW = LOGICAL_W + 240;
+
+    ctx.fillStyle = '#c9bfb0';
+    ctx.fillRect(bleedX, HORIZON_Y - 6, bleedW, 18);
+    ctx.fillStyle = '#ded5c6';
+    ctx.fillRect(bleedX, HORIZON_Y - 9, bleedW, 5);
+    ctx.fillStyle = 'rgba(70, 58, 48, 0.12)';
+    ctx.fillRect(bleedX, HORIZON_Y + 9, bleedW, 4);
+
+    midgroundProps.pillars.forEach(px => {
+      ctx.fillStyle = '#d1c7b6';
+      roundedRectPath(ctx, px - 12, HORIZON_Y - 18, 24, 32, 3);
+      ctx.fill();
+      ctx.fillStyle = '#e2dacb';
+      roundedRectPath(ctx, px - 14, HORIZON_Y - 21, 28, 6, 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px, HORIZON_Y - 25, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    const envMul = getEnvSpeed();
+    trees.forEach(tr => {
+      const sway = Math.sin(tr.phase) * 9.5 * envMul;
+
+      ctx.fillStyle = '#beb4a3';
+      ctx.beginPath();
+      ctx.ellipse(tr.x, tr.y + 2, 22, 7.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#695343';
+      ctx.beginPath();
+      ctx.ellipse(tr.x, tr.y + 2, 15, 4.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const shX = tr.x + tod.sh.dx * (tr.trunkH + tr.r);
+      const shY = tr.y + tod.sh.dy * (tr.trunkH + tr.r) * 0.85;
+      ctx.fillStyle = `rgba(45, 42, 52, ${(tod.sh.alpha * 0.65).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(shX, shY, tr.r * 0.95, tr.r * 0.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#6e4e3a';
+      ctx.lineWidth = 13.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tr.x, tr.y);
+      ctx.quadraticCurveTo(tr.x + sway * 0.25, tr.y - tr.trunkH * 0.5, tr.x + sway * 0.55, tr.y - tr.trunkH);
+      ctx.stroke();
+
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(tr.x + sway * 0.4, tr.y - tr.trunkH * 0.65);
+      ctx.lineTo(tr.x - 19 + sway * 0.7, tr.y - tr.trunkH - 8);
+      ctx.moveTo(tr.x + sway * 0.45, tr.y - tr.trunkH * 0.72);
+      ctx.lineTo(tr.x + 20 + sway * 0.7, tr.y - tr.trunkH - 10);
+      ctx.stroke();
+
+      const cx = tr.x + sway;
+      const cy = tr.y - tr.trunkH - 22;
+      const cDark = tr.hue === 0 ? '#557d52' : '#65854c';
+      const cMain = tr.hue === 0 ? '#6fa063' : '#82a65b';
+      const cLight = tr.hue === 0 ? '#91bf7a' : '#a6c775';
+
+      ctx.fillStyle = cDark;
+      ctx.beginPath();
+      ctx.arc(cx - 21, cy + 10, tr.r * 0.62, 0, Math.PI * 2);
+      ctx.arc(cx + 23, cy + 10, tr.r * 0.60, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = cMain;
+      ctx.beginPath();
+      ctx.arc(cx, cy, tr.r * 0.82, 0, Math.PI * 2);
+      ctx.arc(cx - 23, cy - 4, tr.r * 0.58, 0, Math.PI * 2);
+      ctx.arc(cx + 23, cy - 3, tr.r * 0.58, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = cLight;
+      const hlShift = tod.sh.dx > 0 ? -8 : 8;
+      ctx.beginPath();
+      ctx.arc(cx + hlShift, cy - 12, tr.r * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawMidgroundPlazaProps(tod) {
+    const envMul = getEnvSpeed();
+
+    // 1. Central Stone Basin Fountain with prominent water jets & splash droplets that visibly weaken per seated resident!
+    {
+      const f = midgroundProps.fountain;
+      ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.62).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(f.x + tod.sh.dx * 42, f.y + 8 + tod.sh.dy * 24, 68, 22, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#bab09e';
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y + 6, 64, 21, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#d6cdbc';
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y, 64, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Water surface inside basin (gradually loses bright cyan-blue as residents sit down)
+      const waterDay = lerpRGB([108, 186, 222], [148, 168, 180], desatProgress * 0.75);
+      ctx.fillStyle = worldTime > 80 ? '#4d6f8c' : rgbStr(waterDay);
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y, 53, 15.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Concentric water ripples
+      const r1 = 14 + ((f.ripplePhase * 7) % 30);
+      const r2 = 14 + (((f.ripplePhase * 7) + 15) % 30);
+      ctx.strokeStyle = `rgba(240, 252, 255, ${(0.22 + 0.35 * envMul).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y, r1, r1 * 0.28, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y, r2, r2 * 0.28, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Center pedestal & upper tier
+      ctx.fillStyle = '#c4baa8';
+      ctx.fillRect(f.x - 9, f.y - 28, 18, 28);
+      ctx.fillStyle = '#dcd3c2';
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y - 28, 24, 7.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#c7bdb0';
+      ctx.beginPath();
+      ctx.arc(f.x, f.y - 35, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Point 3: Prominent fountain spray plumes & sparkling splash droplets that weaken stage by stage (100% -> 52% -> 18% -> 0%)
+      if (envMul > 0.005) {
+        const jetHeight = 32 * envMul;
+        const jetReach = 34 * (0.35 + 0.65 * envMul);
+
+        // Center vertical plume
+        ctx.strokeStyle = `rgba(232, 250, 255, ${(0.35 + 0.50 * envMul).toFixed(3)})`;
+        ctx.lineWidth = 2.2 + envMul * 1.8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(f.x, f.y - 37);
+        ctx.lineTo(f.x, f.y - 37 - jetHeight * 0.85);
+        ctx.stroke();
+
+        // Twin side parabolic water arcs
+        ctx.lineWidth = 1.6 + envMul * 1.4;
+        [-1, 1].forEach(side => {
+          ctx.beginPath();
+          ctx.moveTo(f.x, f.y - 37);
+          ctx.quadraticCurveTo(f.x + side * jetReach * 0.55, f.y - 37 - jetHeight, f.x + side * jetReach, f.y - 2);
+          ctx.stroke();
+        });
+
+        // Animated water splash beads along the fountain arcs
+        ctx.fillStyle = `rgba(242, 253, 255, ${(0.40 + 0.55 * envMul).toFixed(3)})`;
+        fountainDrops.forEach(fd => {
+          const u = (fd.phase + f.sprayPhase) % 1;
+          const dx = fd.side * jetReach * u;
+          const peak = jetHeight * (1.05 - Math.abs(fd.side) * 0.15);
+          const dy = -37 - (4 * peak * u * (1 - u)) + u * 35;
+          ctx.beginPath();
+          ctx.arc(f.x + dx, f.y + dy, fd.size * (0.55 + 0.45 * envMul), 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+    }
+
+    // 2. Park Benches
+    midgroundProps.benches.forEach(b => {
+      ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.62).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(b.x + tod.sh.dx * 32, b.y + 8 + tod.sh.dy * 16, 44, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#3f424a';
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = 'round';
+      [-30, 30].forEach(lx => {
+        ctx.beginPath();
+        ctx.moveTo(b.x + lx, b.y - 24);
+        ctx.lineTo(b.x + lx, b.y + 8);
+        ctx.moveTo(b.x + lx - 6, b.y + 8);
+        ctx.lineTo(b.x + lx + 6, b.y - 4);
+        ctx.stroke();
+      });
+
+      ctx.fillStyle = '#a8754b';
+      roundedRectPath(ctx, b.x - 38, b.y - 23, 76, 6, 2);
+      ctx.fill();
+      roundedRectPath(ctx, b.x - 38, b.y - 14, 76, 6, 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#bf895c';
+      roundedRectPath(ctx, b.x - 40, b.y - 4, 80, 7, 2.5);
+      ctx.fill();
+
+      ctx.strokeStyle = '#3f424a';
+      ctx.lineWidth = 2.6;
+      [-37, 37].forEach(ax => {
+        ctx.beginPath();
+        ctx.moveTo(b.x + ax, b.y - 18);
+        ctx.quadraticCurveTo(b.x + ax + (ax < 0 ? -4 : 4), b.y - 8, b.x + ax, b.y + 2);
+        ctx.stroke();
+      });
+    });
+
+    // 3. Raised Stone Greenery Planter Beds
+    midgroundProps.shrubBeds.forEach(sb => {
+      ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.60).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(sb.x + sb.w * 0.5 + tod.sh.dx * 26, sb.y + sb.h - 2 + tod.sh.dy * 15, sb.w * 0.54, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#5c4435';
+      roundedRectPath(ctx, sb.x + 4, sb.y + 4, sb.w - 8, sb.h - 14, 6);
+      ctx.fill();
+
+      for (let i = 0; i < 4; i++) {
+        const bx = sb.x + 20 + i * 26;
+        const by = sb.y + 10 + (i % 2) * 3;
+        ctx.fillStyle = i % 2 === 0 ? '#558a52' : '#6ca15c';
+        ctx.beginPath();
+        ctx.arc(bx, by, 15, 0, Math.PI * 2);
+        ctx.arc(bx - 9, by + 4, 11, 0, Math.PI * 2);
+        ctx.arc(bx + 9, by + 4, 11, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = sb.variant === 0 ? '#d8c3eb' : '#f5ebd0';
+        ctx.beginPath();
+        ctx.arc(bx - 4, by - 5, 2.2, 0, Math.PI * 2);
+        ctx.arc(bx + 5, by - 3, 2.0, 0, Math.PI * 2);
+        ctx.arc(bx + 1, by - 8, 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#cbc1af';
+      roundedRectPath(ctx, sb.x, sb.y + sb.h - 18, sb.w, 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#b4a998';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let sx = sb.x + 24; sx < sb.x + sb.w - 10; sx += 24) {
+        ctx.moveTo(sx, sb.y + sb.h - 16);
+        ctx.lineTo(sx, sb.y + sb.h - 2);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#dcd3c3';
+      roundedRectPath(ctx, sb.x - 2, sb.y + sb.h - 20, sb.w + 4, 5, 2);
+      ctx.fill();
+    });
+
+    // 4. Potted Topiaries
+    midgroundProps.pots.forEach(pt => {
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.scale(pt.size, pt.size);
+
+      ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.58).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(tod.sh.dx * 22, 4 + tod.sh.dy * 12, 16, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = pt.rimCol;
+      ctx.beginPath();
+      ctx.moveTo(-12, -14);
+      ctx.lineTo(12, -14);
+      ctx.lineTo(9, 4);
+      ctx.lineTo(-9, 4);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#d68263';
+      roundedRectPath(ctx, -14, -18, 28, 5, 2);
+      ctx.fill();
+
+      ctx.fillStyle = pt.bushCol;
+      ctx.beginPath();
+      ctx.arc(0, -28, 13.5, 0, Math.PI * 2);
+      ctx.arc(-7, -23, 9.5, 0, Math.PI * 2);
+      ctx.arc(7, -23, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(195, 235, 170, 0.35)';
+      ctx.beginPath();
+      ctx.arc(-4, -32, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    });
+
+    // 5. Street Lamps
+    midgroundProps.lamps.forEach(lm => {
+      const lit = smoothstep(lm.turnOn, lm.turnOn + 2.0, worldTime);
+
+      const shTipX = lm.x + tod.sh.dx * 98;
+      const shTipY = lm.y + tod.sh.dy * 52;
+      ctx.strokeStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.58).toFixed(3)})`;
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lm.x, lm.y + 2);
+      ctx.lineTo(shTipX, shTipY);
+      ctx.stroke();
+
+      ctx.fillStyle = '#383d45';
+      roundedRectPath(ctx, lm.x - 7, lm.y - 14, 14, 18, 3);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(lm.x, lm.y + 4, 10, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#383d45';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.moveTo(lm.x, lm.y - 14);
+      ctx.lineTo(lm.x, lm.y - 88);
+      ctx.stroke();
+
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(lm.x - 9, lm.y - 78);
+      ctx.lineTo(lm.x + 9, lm.y - 78);
+      ctx.stroke();
+
+      if (lit > 0.01) {
+        const g = ctx.createRadialGradient(lm.x, lm.y - 98, 3, lm.x, lm.y - 98, 52);
+        g.addColorStop(0, `rgba(255, 210, 115, ${(0.52 * lit).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(255, 180, 75, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(lm.x, lm.y - 98, 52, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = lit > 0.05
+        ? rgbStr(lerpRGB([195, 222, 235], [255, 224, 132], lit))
+        : 'rgba(210, 234, 245, 0.72)';
+      ctx.beginPath();
+      ctx.moveTo(lm.x - 6, lm.y - 88);
+      ctx.lineTo(lm.x - 9, lm.y - 104);
+      ctx.lineTo(lm.x + 9, lm.y - 104);
+      ctx.lineTo(lm.x + 6, lm.y - 88);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#383d45';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = '#383d45';
+      ctx.beginPath();
+      ctx.moveTo(lm.x - 11, lm.y - 104);
+      ctx.lineTo(lm.x, lm.y - 114);
+      ctx.lineTo(lm.x + 11, lm.y - 104);
+      ctx.closePath();
+      ctx.fill();
+    });
+  }
+
+  function drawShadowPoolsAndCastShadows(tod) {
+    residents.forEach(res => {
+      if (res.done && res.shadowPoolScale > 0.01) {
+        const rx = 60 * res.shadowPoolScale;
+        const ry = 23 * res.shadowPoolScale;
+        const grad = ctx.createRadialGradient(res.x, res.y + 4, 4, res.x, res.y + 4, rx);
+        grad.addColorStop(0, `rgba(22, 20, 34, ${(res.shadowPoolAlpha * 1.15).toFixed(3)})`);
+        grad.addColorStop(0.62, `rgba(26, 24, 38, ${(res.shadowPoolAlpha * 0.84).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(26, 24, 38, 0)');
+        ctx.save();
+        ctx.translate(res.x, res.y + 4);
+        ctx.scale(1, ry / rx);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    });
+
+    ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.68).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.ellipse(
+      flowerbed.x + flowerbed.w * 0.5 + tod.sh.dx * 38,
+      flowerbed.y + flowerbed.h - 4 + tod.sh.dy * 24,
+      flowerbed.w * 0.54,
+      18,
+      0, 0, Math.PI * 2
+    );
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(shelf.x, shelf.y + shelf.h);
+    ctx.lineTo(shelf.x + shelf.w, shelf.y + shelf.h);
+    ctx.lineTo(shelf.x + shelf.w + tod.sh.dx * shelf.h * 0.7, shelf.y + shelf.h + tod.sh.dy * shelf.h * 0.5);
+    ctx.lineTo(shelf.x + tod.sh.dx * shelf.h * 0.7, shelf.y + shelf.h + tod.sh.dy * shelf.h * 0.5);
+    ctx.closePath();
+    ctx.fill();
+
+    residents.forEach(res => {
+      const effectiveH = res.done
+        ? lerp(208, 108, smoothstep(0.72, 1.85, res.doneTime))
+        : 208;
+      const tipX = res.x + tod.sh.dx * effectiveH;
+      const tipY = res.y + tod.sh.dy * effectiveH * 0.45;
+
+      ctx.fillStyle = `rgba(42, 38, 52, ${(tod.sh.alpha * 0.85).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(res.x, res.y + 2, 24, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(res.x - 19, res.y + 2);
+      ctx.lineTo(res.x + 19, res.y + 2);
+      ctx.lineTo(tipX + 16, tipY);
+      ctx.lineTo(tipX - 16, tipY);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.ellipse(tipX, tipY, 17, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawFlowerbedBack() {
+    const { x, y, w, h } = flowerbed;
+    ctx.fillStyle = '#573c2d';
+    roundedRectPath(ctx, x + 6, y + 6, w - 12, h - 22, 8);
+    ctx.fill();
+
+    ctx.fillStyle = '#b9654d';
+    roundedRectPath(ctx, x, y, w, 14, 4);
+    ctx.fill();
+  }
+
+  function drawFlowerbedFrontAndFlowers() {
+    const { x, y, w, h } = flowerbed;
+
+    flowers.filter(f => f.row === 0).forEach(fl => drawSingleFlowerPlant(fl));
+    flowers.filter(f => f.row === 1).forEach(fl => drawSingleFlowerPlant(fl));
+
+    const wallY = y + h - 28;
+    const wallH = 28;
+    ctx.fillStyle = '#c46a50';
+    roundedRectPath(ctx, x, wallY, w, wallH, 5);
+    ctx.fill();
+
+    ctx.strokeStyle = '#e3cdb8';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x + 2, wallY + 14);
+    ctx.lineTo(x + w - 2, wallY + 14);
+    for (let bx = x + 28; bx < x + w - 10; bx += 32) {
+      ctx.moveTo(bx, wallY + 2);
+      ctx.lineTo(bx, wallY + 14);
+      ctx.moveTo(bx - 16, wallY + 14);
+      ctx.lineTo(bx - 16, wallY + wallH - 2);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = '#d68268';
+    roundedRectPath(ctx, x - 3, wallY - 3, w + 6, 7, 3);
+    ctx.fill();
+  }
+
+  function drawSingleFlowerPlant(fl) {
+    const envMul = getEnvSpeed();
+    const w = fl.wilt;
+    const sway = Math.sin(fl.swayPhase) * 2.2 * envMul * (1 - w * 0.8);
+
+    const baseX = fl.x;
+    const baseY = fl.y + 20;
+
+    const bendSide = (fl.idx % 2 === 0) ? 1 : -1;
+    const stemTopX = baseX + sway + bendSide * (w * 25);
+    const stemTopY = baseY - lerp(54, 17, w * w * 0.85 + w * 0.15);
+    const ctrlX = baseX + bendSide * (w * 6);
+    const ctrlY = baseY - lerp(32, 39, w);
+
+    ctx.fillStyle = w > 0.45 ? '#7c8a56' : '#4da64c';
+    ctx.beginPath();
+    ctx.ellipse(baseX - 10, baseY - 14 + w * 6, 10, 4.5, lerp(-0.45, 0.55, w), 0, Math.PI * 2);
+    ctx.ellipse(baseX + 10, baseY - 15 + w * 6, 10, 4.5, lerp(0.45, -0.55, w), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = w > 0.45 ? '#788a4f' : '#439c43';
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(baseX, baseY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, stemTopX, stemTopY);
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(stemTopX, stemTopY);
+
+    if (w > 0.38) {
+      const droopAngle = bendSide * lerp(0.5, 1.85, (w - 0.38) / 0.62);
+      ctx.rotate(droopAngle);
+
+      ctx.fillStyle = '#6f8248';
+      ctx.beginPath();
+      ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = fl.colors.wiltPetal;
+      const spread = lerp(7.5, 3.2, w);
+      for (let p = -1; p <= 1; p++) {
+        ctx.beginPath();
+        ctx.ellipse(8 + Math.abs(p) * 1.5, p * spread * 0.55, 8.5, 4.0, p * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = 'rgba(85, 55, 45, 0.28)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(3, -2); ctx.lineTo(14, -3);
+      ctx.moveTo(3, 2);  ctx.lineTo(14, 3);
+      ctx.stroke();
+    } else {
+      const bloomScale = lerp(1.16 + fl.bloomBoost * 0.24, 0.85, w / 0.38);
+      ctx.scale(bloomScale, bloomScale);
+
+      ctx.fillStyle = fl.colors.petal;
+      for (let p = 0; p < 6; p++) {
+        const a = (p / 6) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 9.8, Math.sin(a) * 9.8, 7.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = 'rgba(255, 255, 240, 0.28)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 9.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = fl.colors.center;
+      ctx.beginPath();
+      ctx.arc(0, 0, 6.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawDustpan() {
+    ctx.save();
+    ctx.translate(dustpan.x, dustpan.y);
+
+    ctx.fillStyle = 'rgba(42, 36, 30, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(4, 14, 24, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#5f7782';
+    ctx.beginPath();
+    ctx.moveTo(-18, 6);
+    ctx.lineTo(22, -4);
+    ctx.lineTo(26, 14);
+    ctx.lineTo(-12, 18);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#849da8';
+    ctx.beginPath();
+    ctx.moveTo(-18, 6);
+    ctx.lineTo(-12, 18);
+    ctx.lineTo(-8, 4);
+    ctx.closePath();
+    ctx.fill();
+
+    if (dustpan.collectedVisual > 0) {
+      const count = Math.min(7, dustpan.collectedVisual);
+      for (let i = 0; i < count; i++) {
+        ctx.fillStyle = leafColors[i % leafColors.length];
+        ctx.beginPath();
+        ctx.ellipse(3 + (i % 3) * 5, 7 - Math.floor(i / 3) * 3, 7.5, 4.5, i * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.strokeStyle = '#8c623f';
+    ctx.lineWidth = 4.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(20, 3);
+    ctx.lineTo(26, -34);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawLeaves(onlyAirborne) {
+    leaves.forEach(lf => {
+      if (lf.state === 'canopy' || lf.state === 'collected') return;
+      const isAir = (lf.state === 'falling' || lf.state === 'sucking');
+      if (onlyAirborne !== isAir) return;
+
+      ctx.save();
+      ctx.translate(lf.x, lf.y);
+      ctx.rotate(lf.rot);
+      ctx.scale(lf.scale, lf.scale);
+
+      if (!isAir) {
+        ctx.fillStyle = 'rgba(44, 32, 22, 0.22)';
+        ctx.beginPath();
+        ctx.ellipse(2, 3.2, 13.5, 7.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = lf.color;
+      ctx.strokeStyle = '#7a3316';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(-13, 0);
+      ctx.quadraticCurveTo(-6, -10.5, 2, -8.5);
+      ctx.quadraticCurveTo(9, -6.5, 14, 0);
+      ctx.quadraticCurveTo(9, 6.5, 2, 8.5);
+      ctx.quadraticCurveTo(-6, 10.5, -13, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(95, 40, 15, 0.62)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-17, 0.5);
+      ctx.lineTo(10, 0);
+      ctx.moveTo(-3, 0);
+      ctx.lineTo(2, -4.8);
+      ctx.moveTo(1, 0);
+      ctx.lineTo(6, 4.5);
+      ctx.stroke();
+
+      ctx.restore();
+    });
+  }
+
+  function drawWoodenShelfAndCrates() {
+    const { x, y, w, h } = shelf;
+
+    ctx.fillStyle = '#7d5638';
+    roundedRectPath(ctx, x + 22, y + 12, w - 44, 54, 4);
+    ctx.fill();
+    roundedRectPath(ctx, x + 4, y + 64, w - 8, h - 68, 5);
+    ctx.fill();
+
+    ctx.fillStyle = '#5e3f28';
+    ctx.fillRect(x + 28, y + 18, w - 56, 46);
+    ctx.fillRect(x + 10, y + 70, 36, 48);
+    ctx.fillRect(x + 50, y + 70, 36, 48);
+    ctx.fillRect(x + 10, y + 124, 36, 48);
+    ctx.fillRect(x + 50, y + 124, 36, 48);
+
+    crates.filter(c => c.state === 'inShelf').forEach(cr => {
+      drawSingleCrate(cr.x, cr.y, cr.rot, 1 + cr.bouncePop * 0.12);
+    });
+
+    ctx.strokeStyle = '#a4754d';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(x + 7, y + 67, w - 14, 108);
+    ctx.strokeRect(x + 25, y + 15, w - 50, 52);
+
+    ctx.fillStyle = '#a4754d';
+    ctx.fillRect(x + w * 0.5 - 3, y + 67, 6, 108);
+    roundedRectPath(ctx, x + 2, y + 63, w - 4, 7, 2);
+    ctx.fill();
+    roundedRectPath(ctx, x + 4, y + 118, w - 8, 6, 2);
+    ctx.fill();
+    roundedRectPath(ctx, x + 2, y + 171, w - 4, 8, 2);
+    ctx.fill();
+    roundedRectPath(ctx, x + 20, y + 11, w - 40, 7, 2);
+    ctx.fill();
+
+    crates.filter(c => c.state !== 'inShelf').forEach(cr => {
+      drawSingleCrate(cr.x, cr.y, cr.rot, 1.0);
+    });
+  }
+
+  function drawSingleCrate(cx, cy, rot, sc = 1) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rot);
+    ctx.scale(sc, sc);
+
+    const s = 33;
+    const hs = s * 0.5;
+
+    ctx.fillStyle = '#cc9862';
+    roundedRectPath(ctx, -hs, -hs, s, s, 3);
+    ctx.fill();
+
+    ctx.strokeStyle = '#9c6c3e';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-hs + 3, -5); ctx.lineTo(hs - 3, -5);
+    ctx.moveTo(-hs + 3, 5);  ctx.lineTo(hs - 3, 5);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#b3804c';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-hs + 3, hs - 3);
+    ctx.lineTo(hs - 3, -hs + 3);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#8f6135';
+    ctx.lineWidth = 2.4;
+    roundedRectPath(ctx, -hs + 1, -hs + 1, s - 2, s - 2, 2.5);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Point 1 Fix: Enlarged (1.38x~1.42x), richly saturated interactive tools with grounded contact shadow & soft white touchable rim!
+  function drawTools() {
+    // 1. Watering Can (Vivid sky-azure enameled tin with warm brass rose head)
+    {
+      const t = tools.can;
+      const isInteractive = !residents[0].done && t.state !== 'abandoned';
+      const sc = t.scale;
+
+      // Ground contact shadow (always anchors tool tangibly onto the stone plaza)
+      const groundY = t.state === 'dragged' ? t.y + 36 : t.y + 20;
+      const shadowScale = t.state === 'dragged' ? 0.85 : 1.05;
+      ctx.fillStyle = t.state === 'dragged' ? 'rgba(32, 28, 38, 0.24)' : 'rgba(32, 28, 38, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(t.x + 2, groundY, 32 * shadowScale, 10.5 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(t.x, t.y);
+      ctx.rotate(t.rot + t.pourTilt);
+      ctx.scale(sc, sc);
+
+      // Helper to trace full watering-can silhouette for subtle white interactive rim
+      if (isInteractive) {
+        ctx.save();
+        ctx.strokeStyle = t.state === 'dragged' ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.78)';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        // Outer white halo rim around handle, spout, rose & body
+        ctx.lineWidth = 8.2;
+        ctx.beginPath();
+        ctx.arc(-4, -14, 15, Math.PI * 0.72, Math.PI * 2.08);
+        ctx.stroke();
+
+        ctx.lineWidth = 10.5;
+        ctx.beginPath();
+        ctx.moveTo(11, 2);
+        ctx.lineTo(29, -14);
+        ctx.stroke();
+
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.beginPath();
+        ctx.ellipse(31, -16, 7.2, 10.2, -0.65, 0, Math.PI * 2);
+        ctx.fill();
+
+        roundedRectPath(ctx, -17.8, -15.8, 34.6, 32.6, 7.5);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Handle loop
+      ctx.strokeStyle = '#266d9e';
+      ctx.lineWidth = 4.0;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(-4, -14, 15, Math.PI * 0.75, Math.PI * 2.05);
+      ctx.stroke();
+
+      // Spout
+      ctx.strokeStyle = '#3687bd';
+      ctx.lineWidth = 5.8;
+      ctx.beginPath();
+      ctx.moveTo(11, 2);
+      ctx.lineTo(29, -14);
+      ctx.stroke();
+
+      // Warm golden-brass sprinkler rose head
+      ctx.fillStyle = '#e8ad38';
+      ctx.strokeStyle = '#a87419';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.ellipse(31, -16, 4.8, 7.8, -0.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Saturated azure-cerulean enameled body
+      const bodyGrad = ctx.createLinearGradient(-15, 0, 15, 0);
+      bodyGrad.addColorStop(0, '#2c7cb0');
+      bodyGrad.addColorStop(0.42, '#57b2e6');
+      bodyGrad.addColorStop(1, '#236896');
+      ctx.fillStyle = bodyGrad;
+      roundedRectPath(ctx, -15, -13, 29, 27, 5);
+      ctx.fill();
+      ctx.strokeStyle = '#1b4f73';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      // Crisp brass band & specular highlight
+      ctx.fillStyle = '#f2be49';
+      ctx.fillRect(-14.5, -8, 28, 3.2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      roundedRectPath(ctx, -9, -3, 5, 14, 2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    // 2. Bamboo Broom (Rich golden-amber bamboo & vivid vermilion-crimson binding)
+    {
+      const t = tools.broom;
+      const isInteractive = !residents[1].done && t.state !== 'abandoned';
+      const sc = t.scale;
+
+      // Ground contact shadow
+      const groundY = t.state === 'dragged' ? t.y + 44 : t.y + 32;
+      const shadowScale = t.state === 'dragged' ? 0.85 : 1.05;
+      ctx.fillStyle = t.state === 'dragged' ? 'rgba(32, 28, 38, 0.24)' : 'rgba(32, 28, 38, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(t.x + 2, groundY, 27 * shadowScale, 9.5 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(t.x, t.y);
+      ctx.rotate(t.rot);
+      ctx.scale(sc, sc);
+
+      // Subtle white touchable halo rim
+      if (isInteractive) {
+        ctx.save();
+        const haloCol = t.state === 'dragged' ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.78)';
+        ctx.strokeStyle = haloCol;
+        ctx.fillStyle = haloCol;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        ctx.lineWidth = 10.6;
+        ctx.beginPath();
+        ctx.moveTo(0, -76);
+        ctx.lineTo(0, -6);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(-8, -9);
+        ctx.lineTo(8, -9);
+        ctx.quadraticCurveTo(18, 8, 22, 26);
+        ctx.lineTo(-22, 26);
+        ctx.quadraticCurveTo(-18, 8, -8, -9);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Warm golden-ochre bamboo pole
+      ctx.strokeStyle = '#d99b38';
+      ctx.lineWidth = 5.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, -76);
+      ctx.lineTo(0, -8);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#99681b';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(-3.2, -56); ctx.lineTo(3.2, -56);
+      ctx.moveTo(-3.2, -34); ctx.lineTo(3.2, -34);
+      ctx.stroke();
+
+      // Rich warm amber brush head fill + individual bamboo bristles
+      ctx.fillStyle = '#c4832b';
+      ctx.beginPath();
+      ctx.moveTo(-5, -8);
+      ctx.lineTo(5, -8);
+      ctx.quadraticCurveTo(14, 8, 19, 24);
+      ctx.lineTo(-19, 24);
+      ctx.quadraticCurveTo(-14, 8, -5, -8);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#8c5614';
+      ctx.lineWidth = 1.6;
+      for (let i = -6; i <= 6; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * 0.75, -8);
+        ctx.quadraticCurveTo(i * 2.0, 8, i * 3.1, 23 + (Math.abs(i) % 2) * 2);
+        ctx.stroke();
+      }
+
+      // Vivid vermilion-red cord bindings
+      ctx.strokeStyle = '#d63a2f';
+      ctx.lineWidth = 3.6;
+      ctx.beginPath();
+      ctx.moveTo(-5.5, -6); ctx.lineTo(5.5, -6);
+      ctx.moveTo(-8.8, 3);  ctx.lineTo(8.8, 3);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // 3. Wooden Cart (Rich warm chestnut-amber deck with bright crimson-painted spoked wheels)
+    {
+      const t = tools.cart;
+      const isInteractive = !residents[2].done && t.state !== 'abandoned';
+      const sc = t.scale;
+
+      // Ground contact shadow
+      const groundY = t.state === 'dragged' ? t.y + 34 : t.y + 22;
+      const shadowScale = t.state === 'dragged' ? 0.88 : 1.05;
+      ctx.fillStyle = t.state === 'dragged' ? 'rgba(32, 28, 38, 0.24)' : 'rgba(32, 28, 38, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(t.x, groundY, 48 * shadowScale, 11.5 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(t.x, t.y);
+      ctx.rotate(t.rot);
+      ctx.scale(sc, sc);
+
+      // Subtle white touchable halo rim
+      if (isInteractive) {
+        ctx.save();
+        const haloCol = t.state === 'dragged' ? 'rgba(255, 255, 255, 0.92)' : 'rgba(255, 255, 255, 0.78)';
+        ctx.strokeStyle = haloCol;
+        ctx.fillStyle = haloCol;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        ctx.lineWidth = 10.2;
+        ctx.beginPath();
+        ctx.moveTo(22, -4);
+        ctx.lineTo(28, -44);
+        ctx.lineTo(35, -46);
+        ctx.moveTo(-24, -4);
+        ctx.lineTo(-24, -22);
+        ctx.stroke();
+
+        roundedRectPath(ctx, -30.6, -9.6, 59.2, 15.2, 5.5);
+        ctx.fill();
+
+        [-16, 15].forEach(wx => {
+          ctx.beginPath();
+          ctx.arc(wx, 6, 13.0, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.restore();
+      }
+
+      // Push handle upright bar & front guard
+      ctx.strokeStyle = '#995326';
+      ctx.lineWidth = 5.2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(22, -4);
+      ctx.lineTo(28, -44);
+      ctx.lineTo(35, -46);
+      ctx.stroke();
+
+      // Bright brass handle grip
+      ctx.strokeStyle = '#e8ad38';
+      ctx.lineWidth = 5.6;
+      ctx.beginPath();
+      ctx.moveTo(29.5, -44.5);
+      ctx.lineTo(35.5, -46.2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#995326';
+      ctx.lineWidth = 5.0;
+      ctx.beginPath();
+      ctx.moveTo(-24, -4);
+      ctx.lineTo(-24, -22);
+      ctx.stroke();
+
+      // Rich saturated honey-chestnut flatbed platform
+      ctx.fillStyle = '#d4833b';
+      roundedRectPath(ctx, -28, -7, 54, 10.5, 3);
+      ctx.fill();
+      ctx.strokeStyle = '#7d441b';
+      ctx.lineWidth = 1.7;
+      ctx.stroke();
+
+      // Two vibrant painted spoked wheels
+      [-16, 15].forEach(wx => {
+        ctx.save();
+        ctx.translate(wx, 6);
+        ctx.rotate(t.wheelAngle);
+        ctx.fillStyle = '#59361f';
+        ctx.beginPath();
+        ctx.arc(0, 0, 10.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#d6513a';
+        ctx.beginPath();
+        ctx.arc(0, 0, 7.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#f5c767';
+        ctx.lineWidth = 1.9;
+        ctx.beginPath();
+        ctx.moveTo(-7, 0); ctx.lineTo(7, 0);
+        ctx.moveTo(0, -7); ctx.lineTo(0, 7);
+        ctx.stroke();
+
+        ctx.fillStyle = '#472d1b';
+        ctx.beginPath();
+        ctx.arc(0, 0, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      ctx.restore();
+    }
+  }
+
+  // Point 2 Fix:
+  // - Deformed 1.26x larger expressive head (radius ~24px) so eyes, brows, and mouth read clearly at full plaza zoom!
+  // - Distinct emotional progression:
+  //   * 'expect': Lively raised brows, bright eyes, cheerful smile while working or reaching out with open spread hand ("パー")
+  //   * 'shock': Wide-eyed stunned surprise, high arched brows, open 'O' mouth at the exact beat of empty-handed miss, as hand snaps from open "パー" into a clenched empty fist "グー"!
+  //   * 'listless': Drooping sad brows, half-lidded hollow gaze, downturned/flat listless mouth as they slump onto cobblestones
+  // - Distinct 2-segment arm with clear elbow bend and rounded articulated hand silhouette (open 5-finger "パー" vs clenched fist "グー")
+  function drawResident(res) {
+    const envBreath = worldFrozen ? 0 : Math.sin(res.breathPhase) * 2.2;
+
+    const outfits = [
+      { shirt: '#f5eedc', over: '#4c7a58', pants: '#735844', shoe: '#4a372b', hat: '#e3c178', band: '#b55445', skin: '#f7cfb6', hair: '#6e4c36' },
+      { shirt: '#f7f4ec', over: '#b85c44', pants: '#43536b', shoe: '#3d332d', hat: '#d9a443', band: '#8c5e2a', skin: '#f6ccb2', hair: '#543b2c' },
+      { shirt: '#edd09d', over: '#486685', pants: '#486685', shoe: '#473529', hat: '#8c6243', band: '#5e3f28', skin: '#f5c9ae', hair: '#4a3528' }
+    ];
+    const pal = outfits[res.id];
+
+    ctx.save();
+    ctx.translate(res.x, res.y);
+
+    if (!res.done) {
+      // === STANDING / WORKING / REACHING RESIDENT ===
+      const dir = res.facing;
+      const lean = res.reachingForStolen ? dir * 0.16 : 0;
+      const isReachingOpen = res.reachingForStolen || res.cyclePhase === 'reach';
+      const handMode = isReachingOpen ? 'open' : 'hold';
+      const mood = isReachingOpen ? 'eager' : (res.lookNeighborTimer > 0 ? 'concern' : 'expect');
+
+      // Shoes
+      [-11, 11].forEach(fx => {
+        ctx.fillStyle = pal.shoe;
+        ctx.beginPath();
+        ctx.ellipse(fx + dir * 3, -5, 11.5, 6.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Legs
+      ctx.strokeStyle = pal.pants;
+      ctx.lineWidth = 14;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-10, -10);
+      ctx.lineTo(-9, -90);
+      ctx.moveTo(10, -10);
+      ctx.lineTo(9, -90);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(0, -90 + envBreath);
+      ctx.rotate(lean);
+
+      const relHandX = clamp(res.handX - res.x, -76, 76);
+      const relHandY = clamp(res.handY - (res.y - 90), -82, 35);
+
+      // Back Arm with clear elbow bend
+      drawArticulatedArm(
+        dir * -8, -46,
+        relHandX * 0.58 - dir * 8, relHandY + 7,
+        dir, pal.shirt, pal.skin,
+        isReachingOpen ? 'open' : 'relax',
+        0
+      );
+
+      // Torso
+      ctx.fillStyle = pal.shirt;
+      roundedRectPath(ctx, -22, -58, 44, 60, 14);
+      ctx.fill();
+
+      ctx.fillStyle = pal.over;
+      if (res.id === 0) {
+        roundedRectPath(ctx, -19, -41, 38, 52, 8);
+        ctx.fill();
+        ctx.fillRect(-11, -55, 5, 17);
+        ctx.fillRect(6, -55, 5, 17);
+      } else if (res.id === 1) {
+        roundedRectPath(ctx, -21, -54, 42, 50, 10);
+        ctx.fill();
+        ctx.fillStyle = pal.shirt;
+        ctx.beginPath();
+        ctx.moveTo(-8, -55); ctx.lineTo(8, -55); ctx.lineTo(0, -38);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        roundedRectPath(ctx, -20, -43, 40, 45, 8);
+        ctx.fill();
+        ctx.fillRect(-14, -56, 6, 17);
+        ctx.fillRect(8, -56, 6, 17);
+      }
+
+      // 1.26x Expressive Head & Hat (placed at -85 so overall height stays ~208px)
+      const headTilt = res.lookNeighborTimer > 0 ? dir * 0.08 : (res.reachingForStolen ? dir * 0.10 : 0);
+      drawExpressiveHead(0, -85, dir, headTilt, 0, res.blinkTimer < 0, pal, res.id, mood, false);
+
+      // Front Arm with clear elbow joint & rounded hand ("パー" when reaching!)
+      drawArticulatedArm(
+        dir * 6, -46,
+        relHandX, relHandY,
+        dir, pal.shirt, pal.skin,
+        handMode,
+        0
+      );
+
+      ctx.restore();
+    } else {
+      // === PRE-EMPTED / SEATED RESIDENT (System B + Point 2 Expressive Empty-Fist & Pathos) ===
+      const t = res.doneTime;
+      const dir = res.facing;
+
+      // Timing choreography:
+      // 0.00..0.14s: Fingers still spread wide ("パー") right as tool finishes task
+      // 0.14..0.88s: Hand snaps shut into a clear clenched empty fist ("グー"!) grabbing thin air while face shows stunned 'shock'
+      // 0.88..1.95s: Stares down at empty hand, expression shifts to 'listless' sadness, knees fold & body sinks onto cobblestones
+      // 4.0..12.0s: Stage 2 Slump (arms drop limp onto knees, shoulders sag, hollow gaze at feet)
+      // 12.0s+: Stage 3 Deep curl (hugs knees, curls back, buries face)
+      const fistCloseP = smoothstep(0.08, 0.24, t);
+      const sitT = smoothstep(0.82, 1.90, t);
+      const slumpT = smoothstep(4.0, 7.5, t);
+      const curlT = smoothstep(12.0, 15.5, t);
+
+      const hipY = lerp(-90, -18, sitT);
+      const kneeBend = sitT;
+
+      const kneeX = dir * lerp(6, lerp(29, 21, curlT), kneeBend);
+      const kneeY = lerp(-48, lerp(-32, -43, curlT), kneeBend);
+      const footX = dir * lerp(4, lerp(45, 31, curlT), kneeBend);
+      const footY = -6;
+
+      // Back Leg & Shoe
+      ctx.strokeStyle = pal.pants;
+      ctx.lineWidth = 14;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-dir * 4, hipY);
+      ctx.lineTo(kneeX - dir * 5, kneeY + 2);
+      ctx.lineTo(footX - dir * 5, footY);
+      ctx.stroke();
+
+      ctx.fillStyle = pal.shoe;
+      ctx.beginPath();
+      ctx.ellipse(footX - dir * 2, footY + 1, 11.5, 6.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const spineAngle = dir * (lerp(0.12, 0.24, sitT) + slumpT * 0.20 + curlT * 0.32);
+      const shoulderDrop = slumpT * 5 + curlT * 6;
+
+      ctx.save();
+      ctx.translate(0, hipY + envBreath * (1 - curlT * 0.5));
+      ctx.rotate(spineAngle);
+
+      const stareHandT = smoothstep(0.75, 1.55, t);
+      // Outstretched empty-air grab at (dir*62, -48) -> pulled back slightly to stare at clenched fist -> limp on knees -> hugging knees
+      let armTargetX = dir * lerp(62, 34, stareHandT);
+      let armTargetY = lerp(-48, -24, stareHandT);
+
+      armTargetX = lerp(armTargetX, dir * 26, slumpT);
+      armTargetY = lerp(armTargetY, -11, slumpT);
+
+      armTargetX = lerp(armTargetX, dir * 17, curlT);
+      armTargetY = lerp(armTargetY, -18, curlT);
+
+      // Hand silhouette mode:
+      // 0..0.14s: 'open' ("パー") -> 0.14..2.4s: 'fist' ("グー" clutching empty air) -> >2.4s: 'limp'
+      let frontHandMode = 'limp';
+      if (t < 0.14) frontHandMode = 'open';
+      else if (t < 2.6) frontHandMode = 'fist';
+
+      // Back Arm
+      drawArticulatedArm(
+        -dir * 6, -46 + shoulderDrop,
+        armTargetX - dir * 7, armTargetY + 5,
+        dir, pal.shirt, pal.skin,
+        t < 1.2 ? 'relax' : 'limp',
+        0
+      );
+
+      // Torso
+      const torsoH = 58 - curlT * 6;
+      ctx.fillStyle = pal.shirt;
+      roundedRectPath(ctx, -22, -torsoH + 2, 44, torsoH, 15);
+      ctx.fill();
+
+      ctx.fillStyle = pal.over;
+      roundedRectPath(ctx, -20, -torsoH + 14, 40, torsoH - 12, 10);
+      ctx.fill();
+
+      ctx.restore();
+
+      // Front Leg & Shoe
+      ctx.strokeStyle = pal.pants;
+      ctx.lineWidth = 14.5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(dir * 2, hipY + 2);
+      ctx.lineTo(kneeX, kneeY);
+      ctx.lineTo(footX, footY);
+      ctx.stroke();
+
+      ctx.fillStyle = pal.shoe;
+      ctx.beginPath();
+      ctx.ellipse(footX + dir * 3, footY + 1, 12, 6.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Head & Front Arm over knees
+      ctx.save();
+      ctx.translate(0, hipY + envBreath * (1 - curlT * 0.5));
+      ctx.rotate(spineAngle);
+
+      const torsoH2 = 58 - curlT * 6;
+      const headDropY = -torsoH2 - 23 + shoulderDrop + slumpT * 6 + curlT * 15;
+      const headFwdX = dir * (stareHandT * 5 + slumpT * 7 + curlT * 11);
+      // Keep face visible during shock & slump so viewer clearly reads the stunned -> listless expression!
+      const headBow = dir * (stareHandT * 0.20 + slumpT * 0.22 + curlT * 0.42);
+      const gazeDown = lerp(0.1, 1.0, smoothstep(0.75, 4.5, t));
+
+      const mood = t < 1.05 ? 'shock' : 'listless';
+      drawExpressiveHead(
+        headFwdX, headDropY,
+        dir, headBow, gazeDown,
+        res.blinkTimer < 0 || curlT > 0.72,
+        pal, res.id,
+        mood,
+        curlT > 0.68
+      );
+
+      // Front Arm with clear elbow bend + unmistakable "パー" -> "グー" empty-air clutch silhouette!
+      // Subtle radial puff ring around the empty-air clutch during the first 0.55s so the viewer's eye catches the empty grab!
+      drawArticulatedArm(
+        dir * 6, -46 + shoulderDrop,
+        armTargetX, armTargetY,
+        dir, pal.shirt, pal.skin,
+        frontHandMode,
+        t < 0.75 ? (1 - t / 0.75) * fistCloseP : 0
+      );
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // Point 2 Fix: 2-Segment Arm with inverse-kinematics elbow bend & clear rounded hand ("パー" spread fingers vs "グー" clenched fist)
+  function drawArticulatedArm(sx, sy, hx, hy, dir, sleeveCol, skinCol, handMode, emptyClutchPulse) {
+    const dx = hx - sx;
+    const dy = hy - sy;
+    const dist = Math.max(4, Math.hypot(dx, dy));
+    const maxLen = 54;
+    const clampedDist = Math.min(dist, maxLen);
+
+    // Compute natural downward/backward elbow bend via perpendicular offset
+    const bendAmt = Math.sqrt(Math.max(6, (maxLen * 0.54) * (maxLen * 0.54) - (clampedDist * 0.5) * (clampedDist * 0.5))) * 0.72;
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    // Choose the perpendicular direction that drops the elbow naturally downward (+y) and slightly behind the reach
+    const sign = (ny >= 0) ? 1 : -1;
+    const ex = sx + dx * 0.48 + nx * sign * bendAmt - dir * 3;
+    const ey = sy + dy * 0.48 + Math.abs(ny) * bendAmt + 4;
+
+    // Upper arm sleeve
+    ctx.strokeStyle = sleeveCol;
+    ctx.lineWidth = 12.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+
+    // Rounded elbow joint & forearm sleeve
+    ctx.lineWidth = 11.0;
+    ctx.beginPath();
+    ctx.moveTo(ex, ey);
+    ctx.lineTo(hx, hy);
+    ctx.stroke();
+
+    // Subtle sleeve cuff shading at wrist
+    const wristAng = Math.atan2(hy - ey, hx - ex);
+    ctx.fillStyle = 'rgba(70, 52, 42, 0.14)';
+    ctx.beginPath();
+    ctx.arc(ex, ey, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle visual air-puff ring when hand snaps shut on empty air ("空をつかむ" highlight, zero symbols!)
+    if (emptyClutchPulse > 0.02) {
+      const ringR = 12 + (1 - emptyClutchPulse) * 14;
+      ctx.strokeStyle = `rgba(255, 252, 244, ${(emptyClutchPulse * 0.72).toFixed(3)})`;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(hx + dir * 2, hy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Articulated Rounded Hand at (hx, hy)
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(wristAng);
+
+    if (handMode === 'open') {
+      // "パー" (Spread Open Palm reaching eagerly!)
+      ctx.fillStyle = skinCol;
+      ctx.strokeStyle = '#c99377';
+      ctx.lineWidth = 1.2;
+
+      // Rounded palm
+      ctx.beginPath();
+      ctx.arc(3, 0, 7.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Thumb + 4 spread rounded fingers clearly fanning outward
+      const fingerAngles = [-1.15, -0.52, -0.15, 0.22, 0.62];
+      const fingerLens =   [6.5,   8.8,   9.6,   9.2,  7.8];
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 5; i++) {
+        const fa = fingerAngles[i];
+        const fl = fingerLens[i];
+        // Outline pass
+        ctx.strokeStyle = '#c99377';
+        ctx.lineWidth = 4.6;
+        ctx.beginPath();
+        ctx.moveTo(3, 0);
+        ctx.lineTo(3 + Math.cos(fa) * fl, Math.sin(fa) * fl);
+        ctx.stroke();
+        // Skin fill pass
+        ctx.strokeStyle = skinCol;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(3, 0);
+        ctx.lineTo(3 + Math.cos(fa) * fl, Math.sin(fa) * fl);
+        ctx.stroke();
+      }
+    } else if (handMode === 'fist') {
+      // "グー" (Clenched Round Fist clutching empty air!)
+      ctx.fillStyle = skinCol;
+      ctx.strokeStyle = '#b57b5e';
+      ctx.lineWidth = 1.6;
+
+      // Plump clenched fist silhouette
+      ctx.beginPath();
+      ctx.arc(3.5, 0.5, 8.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Curled finger knuckle creases & tucked thumb clearly showing a closed fist
+      ctx.strokeStyle = '#b57b5e';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(5.2, -2.5, 2.6, -0.6, 1.8);
+      ctx.moveTo(4.0, 0.5);
+      ctx.arc(5.4, 0.5, 2.6, -0.5, 1.8);
+      ctx.moveTo(3.5, 3.5);
+      ctx.arc(4.8, 3.5, 2.4, -0.5, 1.8);
+      ctx.stroke();
+
+      // Tucked thumb across curled fingers
+      ctx.fillStyle = skinCol;
+      ctx.strokeStyle = '#b57b5e';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.ellipse(2.2, -3.6, 4.6, 2.7, 0.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // Soft rounded resting / holding / limp hand with gentle thumb bump
+      ctx.fillStyle = skinCol;
+      ctx.strokeStyle = '#c99377';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.ellipse(3.5, 0.5, 7.6, 6.4, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Soft thumb lobe
+      ctx.beginPath();
+      ctx.ellipse(2.5, -4.5, 3.8, 2.4, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // Point 2 Fix: 1.26x Enlarged Expressive Head (radius 24px -> 48px diameter) with clear eyes, eyebrows, and mouth!
+  function drawExpressiveHead(hx, hy, dir, rot, gazeDown, eyesClosed, pal, roleId, mood, faceHidden) {
+    ctx.save();
+    ctx.translate(hx, hy);
+    ctx.rotate(rot);
+
+    const R = 24; // 1.26x of previous 19px!
+
+    // Neck
+    ctx.fillStyle = pal.skin;
+    ctx.fillRect(-6, 13, 12, 13);
+
+    // Rounded head
+    ctx.fillStyle = pal.skin;
+    ctx.beginPath();
+    ctx.arc(0, 0, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft ear on side
+    ctx.fillStyle = pal.skin;
+    ctx.beginPath();
+    ctx.arc(-dir * 4, 2, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hair at back & temple
+    ctx.fillStyle = pal.hair;
+    ctx.beginPath();
+    ctx.arc(-dir * 7, -4, R * 0.90, Math.PI * 0.52, Math.PI * 1.78, dir < 0);
+    ctx.fill();
+
+    // 3/4-view facial features (2 expressive eyes, 2 clear eyebrows, warm nose & expressive mouth so emotions read clearly from afar!)
+    if (!faceHidden) {
+      const nearEyeX = dir * 6.5;
+      const farEyeX = dir * 16.5;
+      const eyeY = -0.5 + gazeDown * 5.0;
+
+      // Cheek blush (fades away when listless)
+      const blushAlpha = mood === 'listless' ? 0.12 : 0.38;
+      ctx.fillStyle = `rgba(235, 122, 108, ${blushAlpha})`;
+      ctx.beginPath();
+      ctx.ellipse(dir * 5.5, 6.5 + gazeDown * 2.5, 5.2, 3.2, 0, 0, Math.PI * 2);
+      ctx.ellipse(dir * 18.5, 6.0 + gazeDown * 2.5, 3.6, 2.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // EYES
+      if (mood === 'shock') {
+        // Stunned wide white sclera + small surprised pupils!
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#3b2a22';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(nearEyeX, eyeY - 1, 4.6, 5.4, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(farEyeX, eyeY - 1, 3.8, 4.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#2e2019';
+        ctx.beginPath();
+        ctx.arc(nearEyeX + dir * 0.8, eyeY - 0.5, 2.2, 0, Math.PI * 2);
+        ctx.arc(farEyeX + dir * 0.6, eyeY - 0.5, 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (mood === 'listless') {
+        // Heavy half-lidded / downcast hollow eyes
+        ctx.strokeStyle = '#3b2a22';
+        ctx.fillStyle = '#3b2a22';
+        ctx.lineWidth = 2.2;
+        ctx.lineCap = 'round';
+        if (eyesClosed) {
+          ctx.beginPath();
+          ctx.arc(nearEyeX, eyeY + 1, 3.8, 0.2, Math.PI - 0.2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(farEyeX, eyeY + 1, 3.0, 0.2, Math.PI - 0.2);
+          ctx.stroke();
+        } else {
+          // Lower pupil under drooping flat upper eyelid
+          ctx.beginPath();
+          ctx.arc(nearEyeX, eyeY + 1.8, 2.5, 0, Math.PI);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(farEyeX, eyeY + 1.8, 2.1, 0, Math.PI);
+          ctx.fill();
+
+          // Drooping heavy upper lid line
+          ctx.beginPath();
+          ctx.moveTo(nearEyeX - 4.2, eyeY + 0.8);
+          ctx.lineTo(nearEyeX + 4.2, eyeY + 1.8);
+          ctx.moveTo(farEyeX - 3.2, eyeY + 1.4);
+          ctx.lineTo(farEyeX + 3.2, eyeY + 0.8);
+          ctx.stroke();
+        }
+      } else {
+        // 'expect' / 'eager' / 'concern': Bright lively picture-book eyes with catchlight
+        ctx.strokeStyle = '#3b2a22';
+        ctx.fillStyle = '#32221a';
+        ctx.lineWidth = 2.2;
+        if (eyesClosed) {
+          ctx.beginPath();
+          ctx.arc(nearEyeX, eyeY + 1, 3.6, Math.PI + 0.2, Math.PI * 2 - 0.2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(farEyeX, eyeY + 1, 2.9, Math.PI + 0.2, Math.PI * 2 - 0.2);
+          ctx.stroke();
+        } else {
+          const rNear = mood === 'eager' ? 3.5 : 3.1;
+          const rFar = mood === 'eager' ? 3.0 : 2.6;
+          ctx.beginPath();
+          ctx.ellipse(nearEyeX, eyeY, rNear, rNear * 1.15, 0, 0, Math.PI * 2);
+          ctx.ellipse(farEyeX, eyeY, rFar, rFar * 1.15, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Eye catchlights
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(nearEyeX - 0.8, eyeY - 1.2, 1.15, 0, Math.PI * 2);
+          ctx.arc(farEyeX - 0.6, eyeY - 1.1, 0.95, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // EYEBROWS (boldly readable from afar)
+      ctx.strokeStyle = pal.hair;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      if (mood === 'shock') {
+        // High arched surprised brows
+        ctx.beginPath();
+        ctx.quadraticCurveTo(nearEyeX, eyeY - 13.5, nearEyeX + 4.5, eyeY - 9.5);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(nearEyeX - 4.5, eyeY - 9.5);
+        ctx.quadraticCurveTo(nearEyeX, eyeY - 14.0, nearEyeX + 4.5, eyeY - 9.5);
+        ctx.moveTo(farEyeX - 3.5, eyeY - 9.5);
+        ctx.quadraticCurveTo(farEyeX, eyeY - 13.5, farEyeX + 3.5, eyeY - 9.2);
+        ctx.stroke();
+      } else if (mood === 'listless' || mood === 'concern') {
+        // Sad outer-drooping worried/dejected brows ("ハの字"眉)
+        ctx.beginPath();
+        // Near brow slants down away from center of face
+        ctx.moveTo(nearEyeX + dir * 3.8, eyeY - 7.8);
+        ctx.lineTo(nearEyeX - dir * 4.5, eyeY - 4.2);
+        // Far brow slants down toward outer edge
+        ctx.moveTo(farEyeX - dir * 3.2, eyeY - 7.6);
+        ctx.lineTo(farEyeX + dir * 3.8, eyeY - 4.5);
+        ctx.stroke();
+      } else {
+        // Cheerful raised expectant brows
+        const lift = mood === 'eager' ? 2.2 : 0;
+        ctx.beginPath();
+        ctx.moveTo(nearEyeX - 4.2, eyeY - 6.8 - lift);
+        ctx.quadraticCurveTo(nearEyeX, eyeY - 9.5 - lift, nearEyeX + 4.2, eyeY - 7.0 - lift);
+        ctx.moveTo(farEyeX - 3.2, eyeY - 6.8 - lift);
+        ctx.quadraticCurveTo(farEyeX, eyeY - 9.2 - lift, farEyeX + 3.2, eyeY - 6.8 - lift);
+        ctx.stroke();
+      }
+
+      // Rounded Nose
+      ctx.fillStyle = '#e3aa8d';
+      ctx.beginPath();
+      ctx.arc(dir * 13.0, 3.2 + gazeDown * 3.5, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // MOUTH (Expectant smile -> Stunned 'O' -> Listless downturned/hollow line)
+      const mouthX = dir * 11.5;
+      const mouthY = 10.5 + gazeDown * 3.2;
+      ctx.strokeStyle = '#6e3d31';
+      ctx.fillStyle = '#7d3f34';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+
+      if (mood === 'shock') {
+        // Open surprised 'O' mouth!
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 0.5, 3.6, 4.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (mood === 'listless') {
+        // Downturned, deflated listless mouth
+        ctx.beginPath();
+        ctx.moveTo(mouthX - 4.6, mouthY + 2.2);
+        ctx.quadraticCurveTo(mouthX, mouthY - 1.2, mouthX + 4.2, mouthY + 2.4);
+        ctx.stroke();
+      } else if (mood === 'concern') {
+        ctx.beginPath();
+        ctx.moveTo(mouthX - 3.5, mouthY + 1.0);
+        ctx.lineTo(mouthX + 3.5, mouthY + 1.2);
+        ctx.stroke();
+      } else {
+        // Warm expectant smile (wider when eager/reaching)
+        const smileW = mood === 'eager' ? 5.4 : 4.5;
+        ctx.beginPath();
+        ctx.moveTo(mouthX - smileW, mouthY - 0.8);
+        ctx.quadraticCurveTo(mouthX, mouthY + (mood === 'eager' ? 4.8 : 3.6), mouthX + smileW, mouthY - 1.0);
+        ctx.stroke();
+      }
+    }
+
+    // Role Hats scaled cleanly to fit the 1.26x head
+    if (roleId === 0) {
+      ctx.fillStyle = pal.hat;
+      ctx.beginPath();
+      ctx.ellipse(0, -15, 34, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, -17, 20, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = pal.band;
+      ctx.fillRect(-19, -20, 38, 4.8);
+    } else if (roleId === 1) {
+      ctx.fillStyle = pal.hat;
+      ctx.beginPath();
+      ctx.ellipse(-dir * 3, -20, 25, 11.5, -dir * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = pal.hat;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-dir * 4, -30);
+      ctx.lineTo(-dir * 7, -35);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = pal.band;
+      ctx.beginPath();
+      ctx.ellipse(dir * 14, -14, 17, 5, dir * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = pal.hat;
+      ctx.beginPath();
+      ctx.ellipse(-dir * 2, -20, 23, 11.5, -dir * 0.08, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // Point 3 Fix: Delicate notched blossom petals in soft blush pink, warm cream, sakura, and ivory!
+  function drawPetals(filterFn) {
+    for (let i = 0; i < petals.length; i++) {
+      const pt = petals[i];
+      if (!filterFn(pt)) continue;
+
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(pt.rot);
+
+      if (!pt.landed) {
+        ctx.scale(1, 0.62 + Math.abs(Math.cos(pt.t * 4.5 + pt.flutterPhase)) * 0.38);
+      }
+
+      const s = pt.size;
+
+      // Ground drop shadow under petal
+      ctx.fillStyle = 'rgba(42, 34, 48, 0.19)';
+      ctx.beginPath();
+      ctx.ellipse(1.1, 1.7, s * 1.0, s * 0.66, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Classic heart-notched blossom petal silhouette (sakura / apple-blossom petal shape!)
+      ctx.fillStyle = pt.col.fill;
+      ctx.strokeStyle = pt.col.stroke;
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.moveTo(-s, 0); // Tapered petal base
+      ctx.quadraticCurveTo(-s * 0.25, -s * 0.88, s * 0.72, -s * 0.48);
+      ctx.quadraticCurveTo(s * 1.05, -s * 0.24, s * 0.66, 0); // Delicate cleft notch at petal tip!
+      ctx.quadraticCurveTo(s * 1.05, s * 0.24, s * 0.72, s * 0.48);
+      ctx.quadraticCurveTo(-s * 0.25, s * 0.88, -s, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Soft warm gradient blush near the petal base
+      ctx.fillStyle = pt.col.base;
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      ctx.ellipse(-s * 0.48, 0, s * 0.32, s * 0.22, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      ctx.restore();
+    }
+  }
+
+  function drawEffects() {
+    ctx.fillStyle = 'rgba(175, 228, 255, 0.88)';
+    waterDrops.forEach(d => {
+      const a = 1 - d.life / d.maxLife;
+      ctx.globalAlpha = clamp(a, 0, 1);
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+
+    windTrails.forEach(wt => {
+      const p = clamp(wt.t / wt.duration, 0, 1);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 252, 240, ${((1 - p) * 0.65).toFixed(3)})`;
+      ctx.lineWidth = 4 * (1 - p * 0.6);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let s = 0; s <= 24; s++) {
+        const u = s / 24;
+        const wx = lerp(wt.x0, wt.x1, u) + Math.sin(u * Math.PI * 3 + p * 6) * 26 * (1 - u);
+        const wy = lerp(wt.y0, wt.y1, u) - Math.sin(u * Math.PI) * 38 + Math.cos(u * Math.PI * 3 + p * 6) * 14;
+        if (s === 0) ctx.moveTo(wx, wy);
+        else ctx.lineTo(wx, wy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    butterflies.forEach(bf => {
+      const flap = 0.25 + Math.abs(Math.sin(bf.wingPhase)) * 0.75;
+      ctx.save();
+      ctx.translate(bf.x, bf.y);
+      ctx.rotate(Math.sin(bf.t) * 0.25);
+
+      ctx.fillStyle = bf.color;
+      ctx.beginPath();
+      ctx.ellipse(-4 * flap, -3, 6.5 * flap, 4.5, -0.4, 0, Math.PI * 2);
+      ctx.ellipse(4 * flap, -3, 6.5 * flap, 4.5, 0.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = bf.accent;
+      ctx.beginPath();
+      ctx.ellipse(-3 * flap, 2.5, 4.5 * flap, 3.5, 0.3, 0, Math.PI * 2);
+      ctx.ellipse(3 * flap, 2.5, 4.5 * flap, 3.5, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#4a3b32';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 1.3, 4.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  // Point 3 Fix: Atmospheric lighting + progressive plaza desaturation veil as residents sit down 1 -> 2 -> 3
+  function drawAtmosphericTint(tod) {
+    const bleedX = -320;
+    const bleedW = LOGICAL_W + 640;
+
+    if (worldTime < 24 || (worldTime > 52 && worldTime < 86)) {
+      const isMorning = worldTime < 24;
+      const alpha = (isMorning
+        ? (1 - smoothstep(18, 24, worldTime)) * 0.14
+        : Math.sin(smoothstep(52, 68, worldTime) * Math.PI * 0.5) * (1 - smoothstep(78, 86, worldTime)) * 0.18) * (1 - desatProgress * 0.35);
+
+      if (alpha > 0.005) {
+        const lg = isMorning
+          ? ctx.createLinearGradient(0, 0, LOGICAL_W * 0.75, LOGICAL_H)
+          : ctx.createLinearGradient(LOGICAL_W, 0, LOGICAL_W * 0.2, LOGICAL_H);
+        lg.addColorStop(0, isMorning ? `rgba(255,252,225,${alpha.toFixed(3)})` : `rgba(255,172,84,${alpha.toFixed(3)})`);
+        lg.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = lg;
+        ctx.fillRect(bleedX, -200, bleedW, LOGICAL_H + 400);
+      }
+    }
+
+    if (tod.tint[3] > 0.005) {
+      ctx.fillStyle = `rgba(${tod.tint[0]},${tod.tint[1]},${tod.tint[2]},${tod.tint[3].toFixed(3)})`;
+      ctx.fillRect(bleedX, -200, bleedW, LOGICAL_H + 400);
+    }
+
+    // True Canvas color-saturation reduction across the plaza as each resident sits down (1st: ~13%, 2nd: ~26%, 3rd: ~38%)
+    if (desatProgress > 0.01) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'saturation';
+      const desatAlpha = clamp(desatProgress * 0.38, 0, 0.42);
+      ctx.fillStyle = `rgba(128, 128, 128, ${desatAlpha.toFixed(3)})`;
+      ctx.fillRect(bleedX, -200, bleedW, LOGICAL_H + 400);
+      ctx.restore();
+    }
+  }
+
+  // Point 3 Fix: Wooden Picture Plaques flying in an arc directly from the completed chore site & snapping ("パチン!") onto an angled bundle in top-right!
+  function drawPlaques() {
+    if (plaques.length === 0) return;
+
+    const baseW = 126;
+    const baseH = 132;
+    const anchorX = LOGICAL_W - 28 - baseW * 0.5;
+    const anchorY = 24 + baseH * 0.5;
+
+    // Deep bundle shadow behind landed plaques
+    const landedCount = plaques.filter(p => p.flight > 0.85).length;
+    if (landedCount > 0) {
+      ctx.save();
+      ctx.translate(anchorX + 3, anchorY + 9 + (landedCount - 1) * 5);
+      const ambientHalo = ctx.createRadialGradient(0, 0, 20, 0, 0, baseW * 0.96);
+      const haloAlpha = clamp(0.24 + landedCount * 0.10, 0, 0.58);
+      ambientHalo.addColorStop(0, `rgba(22, 16, 28, ${haloAlpha.toFixed(3)})`);
+      ambientHalo.addColorStop(1, 'rgba(22, 16, 28, 0)');
+      ctx.fillStyle = ambientHalo;
+      ctx.beginPath();
+      ctx.arc(0, 0, baseW * 0.96, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Crisp snap shockwave rings when a flying plaque clacks onto the stack
+    plaqueSnapRings.forEach(sr => {
+      const p = clamp(sr.t / sr.duration, 0, 1);
+      const r = lerp(baseW * 0.42, baseW * 0.88, easeOutCubic(p));
+      ctx.save();
+      ctx.translate(sr.x, sr.y);
+      ctx.strokeStyle = `rgba(255, 246, 212, ${((1 - p) * 0.78).toFixed(3)})`;
+      ctx.lineWidth = 4.5 * (1 - p);
+      roundedRectPath(ctx, -r, -r * 1.04, r * 2, r * 2.08, 22);
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    plaques.forEach((pl, idx) => {
+      const destX = anchorX + pl.ox;
+      const destY = anchorY + pl.oy;
+
+      let px, py, rot, sc;
+      if (pl.flight < 1) {
+        // Parabolic flight arc from completed work site up to top-right stack
+        const fp = easeInOutCubic(pl.flight);
+        const arcLift = Math.sin(pl.flight * Math.PI) * 145;
+        px = lerp(pl.originX, destX, fp);
+        py = lerp(pl.originY, destY, fp) - arcLift;
+        rot = lerp(pl.startAngle, pl.angle, fp);
+        // Starts smaller at ground scale, swells mid-flight, lands crisply at 1.08 -> 1.0
+        sc = lerp(0.42, 1.10, smoothstep(0, 0.72, pl.flight)) * lerp(1.0, 0.95, smoothstep(0.85, 1.0, pl.flight));
+
+        // Soft luminous motion trail while flying across the plaza
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 248, 222, ${(Math.sin(pl.flight * Math.PI) * 0.45).toFixed(3)})`;
+        ctx.lineWidth = 14 * Math.sin(pl.flight * Math.PI);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        const trailT = Math.max(0, pl.flight - 0.14);
+        const tfp = easeInOutCubic(trailT);
+        const tLift = Math.sin(trailT * Math.PI) * 145;
+        ctx.moveTo(lerp(pl.originX, destX, tfp), lerp(pl.originY, destY, tfp) - tLift);
+        ctx.lineTo(px, py);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        // Crisp "パチン!" snap compression & settle onto stack
+        const snapWave = Math.sin(pl.snapBounce * Math.PI * 2.5) * pl.snapBounce;
+        px = destX;
+        py = destY + snapWave * 3.5;
+        rot = pl.angle + snapWave * 0.025;
+        sc = 1.0 - Math.sin(pl.snapBounce * Math.PI) * 0.06;
+      }
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(rot);
+      ctx.scale(sc, sc);
+
+      if (pl.popGlow > 0.01) {
+        ctx.fillStyle = `rgba(255, 248, 210, ${(pl.popGlow * 0.50).toFixed(3)})`;
+        roundedRectPath(ctx, -baseW * 0.5 - 8, -baseH * 0.5 - 8, baseW + 16, baseH + 16, 18);
+        ctx.fill();
+      }
+
+      // Drop shadow (deeper mid-flight, tight & stacked when snapped)
+      const shadowOff = pl.flight < 1 ? 16 : (6 + idx * 2.5);
+      ctx.fillStyle = `rgba(24, 16, 12, ${(0.24 + idx * 0.08).toFixed(3)})`;
+      roundedRectPath(ctx, -baseW * 0.5 + 4, -baseH * 0.5 + shadowOff, baseW, baseH, 14);
+      ctx.fill();
+
+      // Thick dark-walnut wooden plank edge
+      ctx.fillStyle = '#6e4729';
+      roundedRectPath(ctx, -baseW * 0.5 - 1, -baseH * 0.5 - 1, baseW + 2, baseH + 7, 14);
+      ctx.fill();
+
+      // Warm honey-wood face
+      const woodGrad = ctx.createLinearGradient(0, -baseH * 0.5, 0, baseH * 0.5);
+      woodGrad.addColorStop(0, '#f5e2bf');
+      woodGrad.addColorStop(1, '#dfc08e');
+      ctx.fillStyle = woodGrad;
+      roundedRectPath(ctx, -baseW * 0.5, -baseH * 0.5, baseW, baseH, 13);
+      ctx.fill();
+
+      ctx.strokeStyle = '#8c5f37';
+      ctx.lineWidth = 2.4;
+      roundedRectPath(ctx, -baseW * 0.5, -baseH * 0.5, baseW, baseH, 13);
+      ctx.stroke();
+
+      ctx.fillStyle = '#faf3e3';
+      roundedRectPath(ctx, -baseW * 0.5 + 9, -baseH * 0.5 + 9, baseW - 18, baseH - 18, 9);
+      ctx.fill();
+      ctx.strokeStyle = '#c49d6c';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.fillStyle = '#7d5331';
+      ctx.beginPath();
+      ctx.arc(0, -baseH * 0.5 + 5, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Miniature picture (strictly illustration only, zero text/symbols)
+      if (pl.type === 'water') {
+        const flowersMini = [
+          { x: -27, y: -6,  c: '#f05b54' },
+          { x: 0,   y: -17, c: '#f7a236' },
+          { x: 27,  y: -5,  c: '#e8729a' }
+        ];
+        flowersMini.forEach(fm => {
+          ctx.strokeStyle = '#439c43';
+          ctx.lineWidth = 3.6;
+          ctx.beginPath();
+          ctx.moveTo(fm.x, 26);
+          ctx.lineTo(fm.x, fm.y);
+          ctx.stroke();
+
+          ctx.fillStyle = '#57ab52';
+          ctx.beginPath();
+          ctx.ellipse(fm.x - 6, 14, 5.5, 2.8, -0.4, 0, Math.PI * 2);
+          ctx.ellipse(fm.x + 6, 14, 5.5, 2.8, 0.4, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = fm.c;
+          for (let k = 0; k < 6; k++) {
+            const a = (k / 6) * Math.PI * 2;
+            ctx.beginPath();
+            ctx.arc(fm.x + Math.cos(a) * 7.5, fm.y + Math.sin(a) * 7.5, 5.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#ffe169';
+          ctx.beginPath();
+          ctx.arc(fm.x, fm.y, 4.8, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.fillStyle = '#c46a50';
+        roundedRectPath(ctx, -42, 23, 84, 21, 4);
+        ctx.fill();
+        ctx.fillStyle = '#d68268';
+        roundedRectPath(ctx, -44, 21, 88, 5, 2);
+        ctx.fill();
+      } else if (pl.type === 'sweep') {
+        for (let r = 0; r < 2; r++) {
+          for (let c = 0; c < 3; c++) {
+            const tx = -42 + c * 29 + (r % 2) * 4;
+            const ty = 10 + r * 16;
+            ctx.fillStyle = '#d8d0c1';
+            roundedRectPath(ctx, tx, ty, 25, 13, 3);
+            ctx.fill();
+            ctx.fillStyle = 'rgba(255,255,255,0.88)';
+            ctx.fillRect(tx + 3, ty + 2, 12, 3.5);
+          }
+        }
+        ctx.fillStyle = '#ffe082';
+        ctx.beginPath();
+        ctx.arc(-26, -10, 4.0, 0, Math.PI * 2);
+        ctx.arc(27, -16, 3.2, 0, Math.PI * 2);
+        ctx.arc(-10, 1, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.translate(7, -5);
+        ctx.rotate(0.32);
+        ctx.strokeStyle = '#d99b38';
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0, -32);
+        ctx.lineTo(0, 2);
+        ctx.stroke();
+        ctx.fillStyle = '#c4832b';
+        ctx.beginPath();
+        ctx.moveTo(-5, 2);
+        ctx.lineTo(5, 2);
+        ctx.lineTo(15, 27);
+        ctx.lineTo(-15, 27);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#d63a2f';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.moveTo(-7, 8); ctx.lineTo(7, 8);
+        ctx.stroke();
+        ctx.restore();
+      } else if (pl.type === 'carry') {
+        ctx.fillStyle = '#6e4b30';
+        roundedRectPath(ctx, -35, -10, 70, 52, 4);
+        ctx.fill();
+        roundedRectPath(ctx, -18, -35, 36, 26, 3);
+        ctx.fill();
+
+        const miniSlots = [
+          { x: -17, y: 27 }, { x: 17, y: 27 },
+          { x: -17, y: 3 },  { x: 17, y: 3 },
+          { x: 0,   y: -22 }
+        ];
+        miniSlots.forEach(ms => {
+          ctx.fillStyle = '#cf9b63';
+          roundedRectPath(ctx, ms.x - 12, ms.y - 10, 24, 20, 2);
+          ctx.fill();
+          ctx.strokeStyle = '#96683b';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(ms.x - 9, ms.y + 7);
+          ctx.lineTo(ms.x + 9, ms.y - 7);
+          ctx.stroke();
+        });
+
+        ctx.strokeStyle = '#9e7049';
+        ctx.lineWidth = 3.8;
+        ctx.strokeRect(-35, -10, 70, 52);
+        ctx.strokeRect(-18, -35, 36, 25);
+        ctx.beginPath();
+        ctx.moveTo(0, -10); ctx.lineTo(0, 42);
+        ctx.moveTo(-35, 16); ctx.lineTo(35, 16);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    });
+  }
+
+  // Player's White Gloved Hand (~8% screen height = ~66px)
+  function drawPlayerHand() {
+    const g = playerHand.grabAnim;
+    const BASE_HAND_SCALE = 0.72;
+
+    ctx.save();
+    ctx.translate(playerHand.x, playerHand.y);
+    ctx.rotate(-0.22 + playerHand.tilt);
+
+    const sc = BASE_HAND_SCALE * (1.0 - g * 0.05);
+    ctx.scale(sc, sc);
+
+    ctx.save();
+    ctx.translate(7 - g * 3, 12 - g * 5);
+    ctx.fillStyle = 'rgba(20, 18, 32, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(6, 26, 23, 31, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    const outlineCol = '#aeb7c4';
+    const gloveFill = '#fcfdff';
+
+    const fingers = [
+      { bx: 24, by: 22, tx: lerp(31, 22, g), ty: lerp(0, 13, g), w: 12 },
+      { bx: 15, by: 19, tx: lerp(19, 13, g), ty: lerp(-8, 8, g), w: 13 },
+      { bx: 5,  by: 18, tx: lerp(7, 4, g),   ty: lerp(-11, 5, g), w: 13.5 },
+      { bx: -5, by: 20, tx: lerp(-4, -2, g), ty: lerp(-4, 3, g), w: 13.5 }
+    ];
+
+    fingers.forEach(f => {
+      ctx.strokeStyle = outlineCol;
+      ctx.lineWidth = f.w + 2.8;
+      ctx.beginPath();
+      ctx.moveTo(f.bx, f.by);
+      ctx.lineTo(f.tx, f.ty);
+      ctx.stroke();
+
+      ctx.strokeStyle = gloveFill;
+      ctx.lineWidth = f.w;
+      ctx.beginPath();
+      ctx.moveTo(f.bx, f.by);
+      ctx.lineTo(f.tx, f.ty);
+      ctx.stroke();
+    });
+
+    const thumbTx = lerp(-24, -13, g);
+    const thumbTy = lerp(19, 11, g);
+    ctx.strokeStyle = outlineCol;
+    ctx.lineWidth = 16.5;
+    ctx.beginPath();
+    ctx.moveTo(-11, 38);
+    ctx.quadraticCurveTo(-20, 29, thumbTx, thumbTy);
+    ctx.stroke();
+
+    ctx.strokeStyle = gloveFill;
+    ctx.lineWidth = 13.8;
+    ctx.beginPath();
+    ctx.moveTo(-11, 38);
+    ctx.quadraticCurveTo(-20, 29, thumbTx, thumbTy);
+    ctx.stroke();
+
+    ctx.fillStyle = gloveFill;
+    ctx.strokeStyle = outlineCol;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-13, 20);
+    ctx.quadraticCurveTo(-18, 42, -11, 62);
+    ctx.lineTo(21, 62);
+    ctx.quadraticCurveTo(32, 42, 28, 21);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    const palmShade = ctx.createLinearGradient(-15, 30, 28, 30);
+    palmShade.addColorStop(0, 'rgba(205, 214, 228, 0.25)');
+    palmShade.addColorStop(0.45, 'rgba(255, 255, 255, 0)');
+    palmShade.addColorStop(1, 'rgba(188, 198, 214, 0.34)');
+    ctx.fillStyle = palmShade;
+    ctx.fill();
+
+    ctx.strokeStyle = '#cad2df';
+    ctx.lineWidth = 1.6;
+    [-2, 6, 14].forEach((sx, idx) => {
+      ctx.beginPath();
+      ctx.moveTo(sx, 29);
+      ctx.lineTo(sx + (idx - 1) * 1.5, 50);
+      ctx.stroke();
+    });
+
+    ctx.fillStyle = '#f4f6fa';
+    ctx.strokeStyle = outlineCol;
+    ctx.lineWidth = 1.8;
+    roundedRectPath(ctx, -13, 60, 36, 17, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#d3dae6';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-10, 65);
+    ctx.lineTo(20, 65);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Main 60fps Loop
+  let lastTimestamp = performance.now();
+
+  function frame(now) {
+    const rawDt = Math.min((now - lastTimestamp) / 1000, 0.05);
+    lastTimestamp = now;
+
+    // Player's white gloved hand always tracks smoothly at 60fps, even after town freezes
+    updatePlayerHand(rawDt);
+
+    if (!worldFrozen) {
+      const worldDt = rawDt;
+      worldTime += worldDt;
+
+      const tod = getTimeOfDayState(worldTime);
+      updateDraggedToolAndTriggers(worldDt);
+      updateChainsAndTools(worldDt);
+      updateResidentsAndCycles(worldDt, tod);
+      updateEnvironment(worldDt, tod);
+
+      if (finalSequenceActive) {
+        finalSequenceTimer += worldDt;
+        const thirdPlaqueSnapped = plaques.length === 3 && plaques[2].flight >= 1 && plaques[2].snapBounce <= 0.05;
+        const thirdResidentSeated = residents.every(r => r.done && r.doneTime >= 1.92);
+        const allToolsAbandoned = Object.values(tools).every(t => t.state === 'abandoned' && t.fallTimer >= 0.98);
+        const chainsSettled = !chains.water.active && !chains.sweep.active && !chains.carry.active;
+
+        if (finalSequenceTimer > 0.65 && playerHand.grabbedTool) {
+          const gt = playerHand.grabbedTool;
+          playerHand.grabbedTool = null;
+          abandonToolToCobbles(gt);
+        }
+
+        if (thirdPlaqueSnapped && thirdResidentSeated && allToolsAbandoned && chainsSettled) {
+          worldFrozen = true;
+        }
+      }
+    }
+
+    const tod = getTimeOfDayState(worldTime);
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    // 1. Sky (progressively losing blueness per seated resident), clouds, hills, 5 houses, 10 windows, 1 weathervane
+    drawSkyAndDistantView(tod);
+
+    // 2. Soft pale-beige 390-stone cobblestone plaza (~30% subtle joints)
+    drawCobblestonePlaza(tod);
+
+    // 3. Stone balustrade & 4 street trees
+    drawBackBalustradeAndTrees(tod);
+
+    // 4. Midground town-square props (fountain with stage-weakening water spray, benches, street lamps, shrub planters, pots)
+    drawMidgroundPlazaProps(tod);
+
+    // 5. Dark shadow pools & directional time-of-day shadows
+    drawShadowPoolsAndCastShadows(tod);
+
+    // 6. Settled multi-toned pink/cream/white blossom petal drifts on cobblestones, flowerbed rim & shelf base
+    drawPetals(pt => pt.landed && pt.layer === 'ground');
+
+    // 7. Interactive zone props behind/with residents
+    drawFlowerbedBack();
+    drawDustpan();
+    drawLeaves(false);
+    drawWoodenShelfAndCrates();
+
+    // 8. 3 Expressive Residents (1.26x heads, articulated elbows, open "パー" -> clenched "グー" empty grab) + petals on knees/shoes
+    const sortedResidents = [...residents].sort((a, b) => a.y - b.y);
+    sortedResidents.forEach(res => drawResident(res));
+    drawPetals(pt => pt.landed && pt.layer === 'onResident');
+
+    // 9. Brick flowerbed front masonry & 6 flower plants
+    drawFlowerbedFrontAndFlowers();
+
+    // 10. Enlarged (1.4x), saturated tools with subtle white touchable rim & grounded contact shadow
+    drawTools();
+
+    // 11. Airborne leaves, 2 butterflies, water droplets, wind swirls & airborne blossom petals
+    drawLeaves(true);
+    drawEffects();
+    drawPetals(pt => !pt.landed);
+
+    // 12. Time-of-day lighting + progressive plaza desaturation per seated resident
+    drawAtmosphericTint(tod);
+
+    // 13. Wooden picture plaques flying from completed work site & snapping onto angled top-right stack
+    drawPlaques();
+
+    // 14. Player's compact white gloved hand (~8% screen height)
+    drawPlayerHand();
+
+    ctx.restore();
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
